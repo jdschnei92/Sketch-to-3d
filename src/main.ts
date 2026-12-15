@@ -141,6 +141,7 @@ $('btnSample').addEventListener('click', () => useImage(sampleCanvas()));
 function processPaper(resetThreshold: boolean) {
   if (!photo) return;
   flat = flatten(warp(photo, corners));
+  design = null;
   if (resetThreshold) {
     dp.threshold = autoThreshold(flat);
     ($('thr') as HTMLInputElement).value = String(dp.threshold);
@@ -179,9 +180,11 @@ function rebuildDesign() {
     autoBoostPx = auto;
     design = buildDesign(flat!, { ...dp, lineBoost: auto + userBoost });
   };
-  design = buildDesign(flat, { ...dp, lineBoost: userBoost });
-  run(prevMm);
-  run(mmPerPx()); // again once the true scale is known
+  void prevMm;
+  if (!design || design.w !== flat.w || design.h !== flat.h) design = buildDesign(flat, { ...dp, lineBoost: userBoost });
+  const m0 = mmPerPx();
+  run(m0);
+  if (Math.abs(mmPerPx() - m0) > m0 * 0.03) run(mmPerPx()); // again if the outline (and so the scale) changed
   updateDrawLabels();
   syncReliefInputs();
   drawStage();
