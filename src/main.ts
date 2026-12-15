@@ -27,6 +27,7 @@ interface Settings {
   bulgeMM: number;
   bgBulgePct: number;
   aiOn: boolean;
+  edge: 'square' | 'round' | 'full' | 'chamfer';
   aiMM: number;
   shadeMM: number;
   raised: boolean;
@@ -39,7 +40,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, aiMM: 2, shadeMM: 0, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, edge: 'round', aiMM: 2, shadeMM: 0, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -696,7 +697,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edge, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -757,6 +758,7 @@ function syncReliefInputs() {
   $('pieceCtl').style.visibility = S.doubleSided ? 'visible' : 'hidden';
   segSet('mode', 'm', S.mode);
   segSet('style', 's', S.style);
+  segSet('edge', 'e', S.edge);
   const bv = S.style === 'dome' ? S.bulgeMM : S.raisedMM;
   const bs = $('bulge') as HTMLInputElement;
   if (S.units === 'in') Object.assign(bs, { max: '0.32', step: '0.005' });
@@ -903,6 +905,12 @@ onNum('depth', (mm) => (S.depthMM = mm));
 onNum('raisedH', (mm) => (S.raisedMM = mm));
 onNum('shade', (mm) => (S.shadeMM = mm));
 onNum('bgBulge', (v) => (S.bgBulgePct = Math.min(150, v)), false);
+$('edge').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.e) return;
+  S.edge = b.dataset.e as any;
+  changed();
+});
 $('style').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest('button');
   if (!b?.dataset.s) return;

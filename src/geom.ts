@@ -25,6 +25,7 @@ export interface ReliefParams {
   bgBulge?: number; // how much the piece itself domes, as a share of bulgeMM
   depthMap?: Float32Array | null; // optional 0..1 extra height per design pixel (AI depth / shading)
   depthMM?: number; // how much the depth map adds at its highest
+  edge?: 'square' | 'round' | 'full' | 'chamfer'; // outer edge profile (domed style)
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -282,6 +283,19 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
       }
     }
     if (clamped) depth = Math.min(depth, zTop - floor);
+  }
+  // outer edge profile: soften the rim where the face meets the side
+  const edge = p.edge || 'square';
+  if (edge !== 'square') {
+    const floor = Math.min(zTop * 0.5, p.doubleSided ? minMetal / 2 : minMetal);
+    const r = edge === 'full' ? Math.max(0.2, zTop) : edge === 'chamfer' ? Math.min(0.8, zTop * 0.6) : Math.min(0.6, zTop * 0.5);
+    for (let i = 0; i < n; i++) {
+      if (!d.solid.d[i]) continue;
+      const dd = d.distOuter[i] * mmPerPx;
+      if (dd >= r) continue;
+      const drop = edge === 'chamfer' ? r - dd : r - Math.sqrt(Math.max(0, r * r - (r - dd) * (r - dd)));
+      z[i] = Math.max(Math.min(z[i], floor + 0.05), z[i] - drop);
+    }
   }
   return { z, depth, clamped };
 }
