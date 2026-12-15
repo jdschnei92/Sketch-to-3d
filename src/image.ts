@@ -391,6 +391,7 @@ export interface DesignParams {
   tapRaise: Pt[]; // areas forced raised
   tapFlat: Pt[]; // areas forced flat
   roundHoles: { c: Pt; rPx: number }[]; // round holes, centre normalized, radius px
+  fillMode?: 'raised' | 'cut' | 'flat'; // what solidly coloured-in areas become
   editOuter?: Pt[][] | null; // hand-edited outline: closed curves of control points, normalized
   editRaised?: Pt[][] | null; // hand-edited raised shapes
 }
@@ -402,6 +403,7 @@ export interface Design {
   solid: Mask; // silhouette minus holes
   lines: Mask; // inner lines (grooves / ridges)
   raised: Mask; // filled shapes standing proud of the base
+  filled: Mask; // coloured-in ink areas
   holes: Mask;
   outer: Mask; // silhouette without user holes
   regions: Int32Array; // closed areas inside the piece (-1 = none)
@@ -618,12 +620,19 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
     const { lab, sizes } = components(ink);
     for (let i = 0; i < n; i++) if (lab[i] >= 0 && sizes[lab[i]] < p.speck) ink.d[i] = 0;
   }
-  // stroke width estimate = 2 * area / perimeter
+  // coloured-in areas: ink much wider than a pen line
+  const inkEdt = edt((() => { const z = new Uint8Array(n); for (let i = 0; i < n; i++) z[i] = ink.d[i] ? 0 : 1; return z; })(), w, h);
+  const fillR = Math.max(w, h) * 0.011;
+  const core: Mask = { w, h, d: new Uint8Array(n) };
+  for (let i = 0; i < n; i++) core.d[i] = inkEdt[i] >= fillR ? 1 : 0;
+  const filled = dilate(core, fillR + 1);
+  for (let i = 0; i < n; i++) filled.d[i] = filled.d[i] && ink.d[i] ? 1 : 0;
+  // stroke width estimate = 2 * area / perimeter, over pen lines only
   let area = 0, per = 0;
   for (let y = 1; y < h - 1; y++)
     for (let x = 1; x < w - 1; x++) {
       const i = y * w + x;
-      if (!ink.d[i]) continue;
+      if (!ink.d[i] || filled.d[i]) continue;
       area++;
       if (!ink.d[i - 1] || !ink.d[i + 1] || !ink.d[i - w] || !ink.d[i + w]) per++;
     }
@@ -641,8 +650,9 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
     const { lab, sizes } = components(o);
     const inkIn = sizes.map(() => 0);
     let tot = 0;
-    for (let i = 0; i < n; i++) if (lab[i] >= 0) { tot++; if (ink.d[i]) inkIn[lab[i]]++; }
-    if (tot < area * 2.2) return false;
+    let inkAll = 0;
+    for (let i = 0; i < n; i++) if (lab[i] >= 0) { tot++; if (ink.d[i]) { inkAll++; if (!filled.d[i]) inkIn[lab[i]]++; } }
+    if (tot < inkAll * 1.05 + area * 1.2) return false;
     let bare = 0;
     sizes.forEach((s, L) => { if (inkIn[L] > s * 0.6) bare += inkIn[L]; });
     return bare < area * 0.12;
@@ -701,6 +711,7 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
   for (let i = 0; i < n; i++) if (regions[i] >= 0 && state[regions[i]] === 1) raised.d[i] = 1;
   if (p.snap) raised = snapEllipses(raised);
   raised = smoothMask(dilate(raised, strokePx * 1.0 + 0.5), p.smoothPx * 0.6);
+  if ((p.fillMode ?? 'raised') === 'raised') for (let i = 0; i < n; i++) if (filled.d[i] && outer.d[i] && !holes.d[i]) raised.d[i] = 1;
   if (p.editRaised) raised = p.editRaised.length ? rasterCurves(p.editRaised, w, h) : { w, h, d: new Uint8Array(n) };
 
   const outsideOuter = new Uint8Array(n);
@@ -744,6 +755,10 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
     if (distEdge[i] <= keep) lines.d[i] = 0;
     else if (raised.d[i] ? distInRaised[i] <= band : outsideRaisedDist[i] <= band) lines.d[i] = 0;
   }
+  if ((p.fillMode ?? 'raised') !== 'cut') {
+    const f = dilate(filled, 1.5);
+    for (let i = 0; i < n; i++) if (f.d[i]) lines.d[i] = 0;
+  }
   {
     const { lab, sizes } = components(lines);
     const minN = Math.max(6, strokePx * strokePx * 2);
@@ -761,7 +776,7 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
       }
   if (x1 < 0) (x0 = 0), (y0 = 0), (x1 = w - 1), (y1 = h - 1);
   return {
-    w, h, ink, solid, lines, raised, holes, outer, regions, strokePx, gapUsed: gap, lineBoostUsed: boost,
+    w, h, ink, solid, lines, raised, filled, holes, outer, regions, strokePx, gapUsed: gap, lineBoostUsed: boost,
     bbox: { x0, y0, x1: x1 + 1, y1: y1 + 1 }, distOuter, tapRegions,
   };
 }

@@ -93,6 +93,12 @@
       </div>
       <label class="toggle"><input type="checkbox" id="snap" checked> <span>Snap circles and ovals to clean shapes</span></label>
       <label class="toggle"><input type="checkbox" id="autoFill" checked> <span>Fill closed shapes (they stand up as solid objects)</span></label>
+      <span class="lbl">Coloured-in areas</span>
+      <div class="seg" id="fillMode">
+        <button data-f="raised" class="on">Raised</button>
+        <button data-f="cut">Cut in</button>
+        <button data-f="flat">Flat</button>
+      </div>
       <div class="ctl">
         <label for="thr">Ink darkness <output id="thrOut"></output></label>
         <input id="thr" type="range" min="0.2" max="0.95" step="0.01">

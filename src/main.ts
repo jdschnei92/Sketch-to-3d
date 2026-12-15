@@ -50,7 +50,7 @@ let corners: Pt[] = [];
 let flat: Gray | null = null;
 let design: Design | null = null;
 const dp: DesignParams = {
-  threshold: 0.6, gapFill: 5, speck: 60, lineBoost: 0, rimPx: 6, smoothPx: 4, snap: true, autoFill: true,
+  fillMode: 'raised', threshold: 0.6, gapFill: 5, speck: 60, lineBoost: 0, rimPx: 6, smoothPx: 4, snap: true, autoFill: true,
   tapHoles: [], tapRaise: [], tapFlat: [], roundHoles: [],
 };
 let built: Built | null = null;
@@ -629,6 +629,13 @@ bindRange('gap', (v) => (dp.gapFill = v));
 bindRange('boost', (v) => (userBoost = v));
 bindRange('speck', (v) => (dp.speck = v));
 bindRange('smooth', (v) => (dp.smoothPx = v));
+$('fillMode').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.f) return;
+  dp.fillMode = b.dataset.f as any;
+  segSet('fillMode', 'f', dp.fillMode!);
+  rebuildDesign();
+});
 for (const id of ['snap', 'autoFill'] as const)
   $(id).addEventListener('change', (e) => {
     dp[id] = (e.target as HTMLInputElement).checked;
