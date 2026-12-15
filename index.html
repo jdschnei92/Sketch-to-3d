@@ -85,6 +85,8 @@
         <label for="smooth">Smooth <output id="smoothOut"></output></label>
         <input id="smooth" type="range" min="0" max="20" step="1" value="4">
       </div>
+      <button class="btn wide" id="btnSuggest" hidden>✨ AI suggest (Gemini)</button>
+      <p class="note" id="aiDesc" hidden></p>
       <button class="btn primary big wide" id="btnToRelief">Next: see it in 3D</button>
       <div class="legend"><span class="sw solid"></span>Base <span class="sw raised"></span>Shape <span class="sw sunk"></span>Sunk <span class="sw line"></span>Line <span class="sw hole"></span>Hole</div>
       <details class="more" id="adv2">
@@ -270,6 +272,16 @@
       <div class="ctl"><label for="bedZ">Z</label><input id="bedZ" type="number" inputmode="decimal" min="10"></div>
     </div>
     <p class="note">Default is a Bambu Lab A1 Mini (180 × 180 × 180 mm).</p>
+    <span class="lbl">AI suggest (optional, free)</span>
+    <div class="ctl">
+      <label for="gemKey">Gemini API key</label>
+      <input id="gemKey" type="password" autocomplete="off" spellcheck="false" placeholder="Paste key here">
+    </div>
+    <p class="note small">Get a free key at <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">aistudio.google.com/apikey</a>. It stays on this device and is only sent to Google when you tap AI suggest. Free-tier requests may be used by Google to improve its models.</p>
+    <div class="ctl">
+      <label for="gemModel">Gemini model (leave blank for default)</label>
+      <input id="gemModel" type="text" autocomplete="off" spellcheck="false" placeholder="gemini-3.8-flash">
+    </div>
     <div class="row">
       <button type="button" class="btn" id="btnResetDefaults">Reset all settings</button>
       <button class="btn primary" value="ok">Done</button>

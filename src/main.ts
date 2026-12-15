@@ -8,6 +8,7 @@ import { to3MF, toOBJ, toSTL } from './export';
 import { Preview } from './preview';
 import { sampleCanvas } from './sample';
 import { aiDepth } from './ai';
+import { getKey, getModel, setKey, setModel, suggest } from './gemini';
 
 declare const __APP_VERSION__: string;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -133,6 +134,7 @@ async function useImage(src: Blob | HTMLCanvasElement) {
     photo = bitmapToImageData(bmp, 1800);
     corners = detectPaper(photo);
     dp.tapHoles = [];
+    $("aiDesc").hidden = true;
     dp.tapRaise = [];
     dp.tapFlat = [];
     dp.tapSink = [];
@@ -1089,7 +1091,49 @@ $('btnShare').addEventListener('click', async () => {
 });
 
 // ---------------- settings ----------------
-$('btnSettings').addEventListener('click', () => ($('settings') as HTMLDialogElement).showModal());
+$('btnSettings').addEventListener('click', () => {
+  ($('gemKey') as HTMLInputElement).value = getKey();
+  ($('gemModel') as HTMLInputElement).value = getModel();
+  ($('settings') as HTMLDialogElement).showModal();
+});
+$('gemKey').addEventListener('change', (e) => {
+  setKey((e.target as HTMLInputElement).value);
+  syncSuggest();
+});
+$('gemModel').addEventListener('change', (e) => setModel((e.target as HTMLInputElement).value));
+function syncSuggest() {
+  $('btnSuggest').hidden = !getKey();
+}
+syncSuggest();
+$('btnSuggest').addEventListener('click', async () => {
+  if (!flat || !design) return;
+  const b = $('btnSuggest') as HTMLButtonElement;
+  const desc = $('aiDesc');
+  b.disabled = true;
+  b.textContent = 'Asking Gemini…';
+  try {
+    const sg = await suggest(flat);
+    // keep the user's own hole taps; replace shape choices with the suggestion
+    const inside = (p: Pt) => {
+      const x = Math.floor(p[0] * design!.w), y = Math.floor(p[1] * design!.h);
+      return x >= 0 && y >= 0 && x < design!.w && y < design!.h && design!.outer.d[y * design!.w + x] === 1;
+    };
+    dp.tapRaise = sg.raise.filter(inside);
+    dp.tapSink = sg.sink.filter(inside);
+    dp.tapFlat = [];
+    for (const h of sg.holes.filter(inside)) dp.tapHoles.push(h);
+    rebuildDesign();
+    desc.hidden = false;
+    desc.textContent = `${sg.title ? sg.title + ': ' : ''}${sg.description} (${dp.tapRaise.length} raised, ${dp.tapSink!.length} sunk${sg.holes.length ? `, ${sg.holes.length} hole` : ''}. Tap areas to change.)`;
+  } catch (e: any) {
+    console.error(e);
+    desc.hidden = false;
+    desc.textContent = `AI suggest didn't work: ${e?.message || e}. Check the key in Settings, or try again later (the free tier has a daily limit).`;
+  } finally {
+    b.disabled = false;
+    b.textContent = '✨ AI suggest (Gemini)';
+  }
+});
 $('units').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest('button');
   if (!b?.dataset.u) return;
