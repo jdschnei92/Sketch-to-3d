@@ -2,7 +2,7 @@
 import Module from 'manifold-3d';
 import wasmUrl from 'manifold-3d/manifold.wasm?url';
 import type { CrossSection as CS, Manifold as M } from 'manifold-3d';
-import { Design, maskToPolygons, Pt } from './image';
+import { components, Design, edt, maskToPolygons, Pt } from './image';
 
 type Wasm = Awaited<ReturnType<typeof Module>>;
 let wasm: Wasm | null = null;
@@ -20,6 +20,11 @@ export interface ReliefParams {
   thickMM: number; // base plate total thickness
   lineDepthMM: number; // groove depth or ridge height, per face
   raisedMM: number; // height of filled raised shapes above the base
+  style: 'dome' | 'flat'; // domed pillows or crisp flat steps
+  bulgeMM: number; // dome height of the biggest shape
+  bgBulge?: number; // how much the piece itself domes, as a share of bulgeMM
+  depthMap?: Float32Array | null; // optional 0..1 extra height per design pixel (AI depth / shading)
+  depthMM?: number; // how much the depth map adds at its highest
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -66,6 +71,7 @@ function drafted(cs: CS, zWide: number, zNarrow: number, draftDeg: number): M {
 }
 
 export function buildSolid(d: Design, p: ReliefParams): Built {
+  if (p.style === 'dome') return buildDomed(d, p);
   const { CrossSection, Manifold } = wasm!;
   const bw = d.bbox.x1 - d.bbox.x0;
   const mmPerPx = p.widthMM / Math.max(1, bw);
@@ -197,4 +203,191 @@ export function freeSolid(m: M | null | undefined) {
   } catch {
     /* already freed */
   }
+}
+
+
+// ---------------- domed (contoured) relief ----------------
+
+/** Height (mm above the base top) for every design pixel: pillows over shapes, grooves cut in. */
+export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: number): { z: Float32Array; depth: number; clamped: boolean } {
+  const { w, h } = d;
+  const n = w * h;
+  const z = new Float32Array(n).fill(zTop);
+  // shapes to dome: the raised shapes, or the whole piece when there are none
+  let any = false;
+  for (let i = 0; i < n; i++) if (d.raised.d[i]) { any = true; break; }
+  const shapes = any ? d.raised : d.solid;
+  const notShape = new Uint8Array(n);
+  for (let i = 0; i < n; i++) notShape[i] = shapes.d[i] ? 0 : 1;
+  const dist = edt(notShape, w, h);
+  const { lab, sizes } = components(shapes);
+  const R = sizes.map(() => 0);
+  for (let i = 0; i < n; i++) if (lab[i] >= 0 && dist[i] > R[lab[i]]) R[lab[i]] = dist[i];
+  const Rmax = Math.max(1, ...R);
+  const H = Math.max(0, p.bulgeMM);
+  const lip = Math.min(0.4, H * 0.15); // a small crisp step so each shape reads clearly
+  const minMetal = p.minMetalMM;
+  const maxSink = Math.max(0, zTop - (p.doubleSided ? minMetal / 2 : minMetal));
+  for (let i = 0; i < n; i++) {
+    const L = lab[i];
+    if (L < 0) continue;
+    const r = Math.max(1, R[L]);
+    const Hi = H * Math.max(0.35, Math.sqrt(r / Rmax));
+    // height grows from the edge to the middle: steep at the edge, flat on top, no undercuts
+    const t = Math.min(1, dist[i] / r);
+    const f = 1 - (1 - t) * (1 - t);
+    let dz = any ? lip + (Hi - lip) * f : Hi * f;
+    if (d.sunk.d[i]) dz = -Math.min(maxSink, dz);
+    z[i] += dz;
+  }
+  // the piece itself swells gently too, so a plain outline (a bell) becomes a dome
+  if (any && p.bgBulge !== 0) {
+    const notSolid = new Uint8Array(n);
+    for (let i = 0; i < n; i++) notSolid[i] = d.solid.d[i] ? 0 : 1;
+    const ds = edt(notSolid, w, h);
+    const sl = components(d.solid);
+    const Rs = sl.sizes.map(() => 0);
+    for (let i = 0; i < n; i++) if (sl.lab[i] >= 0 && ds[i] > Rs[sl.lab[i]]) Rs[sl.lab[i]] = ds[i];
+    const Hb = H * (p.bgBulge ?? 0.6);
+    for (let i = 0; i < n; i++) {
+      const L = sl.lab[i];
+      if (L < 0) continue;
+      const t = Math.min(1, ds[i] / Math.max(1, Rs[L]));
+      z[i] += Hb * (1 - (1 - t) * (1 - t));
+    }
+  }
+  // optional depth map (AI depth or shading) adds shape inside the piece
+  if (p.depthMap && p.depthMM) for (let i = 0; i < n; i++) if (d.solid.d[i]) z[i] += p.depthMap[i] * p.depthMM;
+  // soften the pillows a touch so the dome has no pixel steps
+  blurInPlace(z, w, h, 1);
+  // pen lines: grooves (or ridges) following the surface
+  let depth = Math.max(0, p.lineDepthMM);
+  let clamped = false;
+  const lineIdx: number[] = [];
+  for (let i = 0; i < n; i++) if (d.lines.d[i]) lineIdx.push(i);
+  if (lineIdx.length && depth > 0.01) {
+    const notLine = new Uint8Array(n);
+    for (let i = 0; i < n; i++) notLine[i] = d.lines.d[i] ? 0 : 1;
+    const dl = edt(notLine, w, h);
+    const draft = p.mode === 'cast' ? p.draftDeg : 0;
+    const wall = depth * Math.tan((draft * Math.PI) / 180) + mmPerPx * 0.7; // horizontal run of the groove wall
+    const floor = p.doubleSided ? minMetal / 2 : minMetal;
+    for (const i of lineIdx) {
+      const k = Math.min(1, (dl[i] * mmPerPx) / wall);
+      if (p.raised) z[i] += depth * k;
+      else {
+        const lim = Math.max(0, z[i] - floor);
+        if (depth > lim) clamped = true;
+        z[i] -= Math.min(depth, lim) * k;
+      }
+    }
+    if (clamped) depth = Math.min(depth, zTop - floor);
+  }
+  return { z, depth, clamped };
+}
+
+function blurInPlace(a: Float32Array, w: number, h: number, r: number) {
+  const tmp = new Float32Array(a.length);
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      let s = 0, c = 0;
+      for (let k = -r; k <= r; k++) {
+        const xx = x + k;
+        if (xx >= 0 && xx < w) (s += a[y * w + xx]), c++;
+      }
+      tmp[y * w + x] = s / c;
+    }
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      let s = 0, c = 0;
+      for (let k = -r; k <= r; k++) {
+        const yy = y + k;
+        if (yy >= 0 && yy < h) (s += tmp[yy * w + x]), c++;
+      }
+      a[y * w + x] = s / c;
+    }
+}
+
+/** Closed block whose top follows the height map, over the design's bounding box. */
+function heightBlock(z: Float32Array, d: Design, mmPerPx: number, cx: number, cy: number, step: number): M {
+  const { Manifold, Mesh } = wasm! as any;
+  const { x0, y0, x1, y1 } = d.bbox;
+  const gx0 = Math.max(0, x0 - step), gy0 = Math.max(0, y0 - step);
+  const nx = Math.ceil((Math.min(d.w - 1, x1 + step) - gx0) / step) + 1;
+  const ny = Math.ceil((Math.min(d.h - 1, y1 + step) - gy0) / step) + 1;
+  const sample = (px: number, py: number) => {
+    // max over the cell so thin peaks are kept; grooves use min so they are kept too
+    const X = Math.min(d.w - 1, Math.round(px)), Y = Math.min(d.h - 1, Math.round(py));
+    return Math.max(0.05, z[Y * d.w + X]);
+  };
+  const nTop = nx * ny;
+  const verts = new Float32Array((nTop + 1) * 3 + nTop * 0);
+  const pos: number[] = [];
+  for (let j = 0; j < ny; j++)
+    for (let i = 0; i < nx; i++) {
+      const px = gx0 + i * step, py = gy0 + j * step;
+      pos.push((px - cx) * mmPerPx, (cy - py) * mmPerPx, sample(px, py));
+    }
+  // bottom: perimeter copies at z=0 plus a centre point
+  const perim: number[] = [];
+  for (let i = 0; i < nx; i++) perim.push(i);
+  for (let j = 1; j < ny; j++) perim.push(j * nx + nx - 1);
+  for (let i = nx - 2; i >= 0; i--) perim.push((ny - 1) * nx + i);
+  for (let j = ny - 2; j >= 1; j--) perim.push(j * nx);
+  const bottomStart = pos.length / 3;
+  for (const v of perim) pos.push(pos[v * 3], pos[v * 3 + 1], 0);
+  const centre = pos.length / 3;
+  pos.push((pos[0] + pos[(nx - 1) * 3]) / 2, (pos[1] + pos[((ny - 1) * nx) * 3 + 1]) / 2, 0);
+  void verts;
+  const tri: number[] = [];
+  // top surface: x grows right, y grows down in the grid but up in mm, so wind accordingly (normal +z)
+  for (let j = 0; j < ny - 1; j++)
+    for (let i = 0; i < nx - 1; i++) {
+      const a = j * nx + i, b = a + 1, c = a + nx, e = c + 1;
+      tri.push(a, c, b, b, c, e);
+    }
+  // walls and bottom
+  const P = perim.length;
+  for (let k = 0; k < P; k++) {
+    const t0 = perim[k], t1 = perim[(k + 1) % P];
+    const b0 = bottomStart + k, b1 = bottomStart + ((k + 1) % P);
+    tri.push(t0, t1, b1, t0, b1, b0);
+    tri.push(centre, b0, b1);
+  }
+  const mesh = new Mesh({ numProp: 3, vertProperties: new Float32Array(pos), triVerts: new Uint32Array(tri) });
+  return new Manifold(mesh);
+}
+
+function buildDomed(d: Design, p: ReliefParams): Built {
+  const { CrossSection, Manifold } = wasm!;
+  const bw = d.bbox.x1 - d.bbox.x0;
+  const mmPerPx = p.widthMM / Math.max(1, bw);
+  const cx = (d.bbox.x0 + d.bbox.x1) / 2, cy = (d.bbox.y0 + d.bbox.y1) / 2;
+  const tol = Math.max(0.5, Math.min(1.2, 0.05 / mmPerPx));
+  const S = t(CrossSection.evenOdd(maskToPolygons(d.solid, mmPerPx, cx, cy, tol) as Pt[][]));
+  const draft = p.mode === 'cast' ? p.draftDeg : 0;
+  const T = Math.max(0.4, p.thickMM);
+  const zTop = p.doubleSided ? T / 2 : T;
+  const hm = heightMap(d, p, mmPerPx, zTop);
+  let zmax = 0;
+  for (let i = 0; i < hm.z.length; i++) if (d.solid.d[i] && hm.z[i] > zmax) zmax = hm.z[i];
+  // grid step: about 0.15 mm, at most ~420 cells across
+  const longest = Math.max(bw, d.bbox.y1 - d.bbox.y0);
+  const step = Math.max(1, Math.round(Math.max(0.15 / mmPerPx, longest / 420)));
+  const block = t(heightBlock(hm.z, d, mmPerPx, cx, cy, step));
+  const prism = drafted(S, 0, zmax + 0.5, draft);
+  let half = t(block.intersect(prism));
+  half = t(half.simplify(0.01));
+  let body = half;
+  if (p.doubleSided) body = t(Manifold.union(half, t(half.mirror([0, 0, 1]))));
+  const k = 1 + Math.max(0, p.shrinkPct) / 100;
+  let solid = k !== 1 ? t(body.scale(k)) : body;
+  const bb = solid.boundingBox();
+  solid = t(solid.translate([0, 0, -bb.min[2]]));
+  freeTracked([solid]);
+  const b2 = solid.boundingBox();
+  return {
+    solid, sizeX: b2.max[0] - b2.min[0], sizeY: b2.max[1] - b2.min[1], sizeZ: b2.max[2] - b2.min[2],
+    volume: solid.volume(), depthUsed: hm.depth, depthClamped: hm.clamped, mmPerPx,
+  };
 }

@@ -47,7 +47,7 @@
 
   <!-- STEP 2 -->
   <section id="s-drawing" class="screen">
-    <div class="seg" id="drawView">
+    <div class="seg" id="drawView" hidden>
       <button data-v="paper">Paper corners</button>
       <button data-v="design" class="on">Design</button>
       <button data-v="edit">Edit outline</button>
@@ -67,7 +67,7 @@
     <div class="panel" id="editPanel" hidden>
       <div class="seg" id="editWhat">
         <button data-e="outer" class="on">Outline</button>
-        <button data-e="raised">Raised shapes</button>
+        <button data-e="raised">Shapes</button>
       </div>
       <p class="note">Drag a point to reshape the curve. Tap the curve to add a point. Press and hold a point to delete it.</p>
       <div class="row">
@@ -78,50 +78,56 @@
     <div class="panel" id="designPanel">
       <div class="tools seg" id="tool2">
         <button data-t="look" class="on">Look</button>
-        <button data-t="raise">Raise / flatten</button>
-        <button data-t="hole">Cut hole</button>
-        <button data-t="round">Round hole</button>
-      </div>
-      <div class="ctl" id="roundCtl" hidden>
-        <label for="rdia">Round hole size <output id="rdiaOut"></output></label>
-        <input id="rdia" type="range" min="1" max="12" step="0.5" value="3">
+        <button data-t="raise">Tap: raise / sink</button>
+        <button data-t="hole">Tap: cut hole</button>
       </div>
       <div class="ctl">
-        <label for="smooth">Smooth outline <output id="smoothOut"></output></label>
+        <label for="smooth">Smooth <output id="smoothOut"></output></label>
         <input id="smooth" type="range" min="0" max="20" step="1" value="4">
-        <small>Irons out pen wobble and little bumps on the edges.</small>
       </div>
-      <label class="toggle"><input type="checkbox" id="snap" checked> <span>Snap circles and ovals to clean shapes</span></label>
-      <label class="toggle"><input type="checkbox" id="autoFill" checked> <span>Fill closed shapes (they stand up as solid objects)</span></label>
-      <span class="lbl">Coloured-in areas</span>
-      <div class="seg" id="fillMode">
-        <button data-f="raised" class="on">Raised</button>
-        <button data-f="cut">Cut in</button>
-        <button data-f="flat">Flat</button>
-      </div>
-      <div class="ctl">
-        <label for="thr">Ink darkness <output id="thrOut"></output></label>
-        <input id="thr" type="range" min="0.2" max="0.95" step="0.01">
-        <small>Slide right if lines are missing, left if paper smudges show up.</small>
-      </div>
-      <div class="ctl">
-        <label for="gap">Close outline gaps <output id="gapOut"></output></label>
-        <input id="gap" type="range" min="0" max="16" step="1" value="5">
-      </div>
-      <div class="ctl">
-        <label for="boost">Line width <output id="boostOut"></output></label>
-        <input id="boost" type="range" min="-3" max="6" step="0.5" value="0">
-        <small>Thin pen lines are widened automatically to the thinnest line that casts well.</small>
-      </div>
-      <div class="ctl">
-        <label for="speck">Remove specks <output id="speckOut"></output></label>
-        <input id="speck" type="range" min="0" max="400" step="10" value="60">
-      </div>
-      <div class="row">
-        <button class="btn" id="btnClearHoles">Reset taps</button>
-        <button class="btn primary" id="btnToRelief">Next: relief</button>
-      </div>
-      <div class="legend"><span class="sw solid"></span>Base <span class="sw raised"></span>Raised shape <span class="sw line"></span>Lines <span class="sw hole"></span>Hole</div>
+      <button class="btn primary big wide" id="btnToRelief">Next: see it in 3D</button>
+      <div class="legend"><span class="sw solid"></span>Base <span class="sw raised"></span>Shape <span class="sw sunk"></span>Sunk <span class="sw line"></span>Line <span class="sw hole"></span>Hole</div>
+      <details class="more" id="adv2">
+        <summary>Advanced</summary>
+        <div class="row">
+          <button class="btn" id="btnGoPaper">Adjust paper corners</button>
+          <button class="btn" id="btnGoEdit">Edit outline by hand</button>
+        </div>
+        <div class="row">
+          <button class="btn" id="btnRoundTool">Add a round hole</button>
+          <button class="btn" id="btnClearHoles">Reset taps</button>
+        </div>
+        <div class="ctl" id="roundCtl" hidden>
+          <label for="rdia">Round hole size <output id="rdiaOut"></output></label>
+          <input id="rdia" type="range" min="1" max="12" step="0.5" value="3">
+        </div>
+        <div class="ctl">
+          <label for="thr">Ink darkness <output id="thrOut"></output></label>
+          <input id="thr" type="range" min="0.2" max="0.95" step="0.01">
+          <small>Slide right if lines are missing, left if paper smudges show up.</small>
+        </div>
+        <label class="toggle"><input type="checkbox" id="snap" checked> <span>Snap circles and ovals to clean shapes</span></label>
+        <label class="toggle"><input type="checkbox" id="autoFill" checked> <span>Closed shapes stand up on their own</span></label>
+        <span class="lbl">Coloured-in areas</span>
+        <div class="seg" id="fillMode">
+          <button data-f="raised" class="on">Raised</button>
+          <button data-f="cut">Cut in</button>
+          <button data-f="flat">Flat</button>
+        </div>
+        <div class="ctl">
+          <label for="gap">Close outline gaps <output id="gapOut"></output></label>
+          <input id="gap" type="range" min="0" max="16" step="1" value="5">
+        </div>
+        <div class="ctl">
+          <label for="boost">Line width <output id="boostOut"></output></label>
+          <input id="boost" type="range" min="-3" max="6" step="0.5" value="0">
+          <small>Thin pen lines are widened automatically to the thinnest line that casts well.</small>
+        </div>
+        <div class="ctl">
+          <label for="speck">Remove specks <output id="speckOut"></output></label>
+          <input id="speck" type="range" min="0" max="400" step="10" value="60">
+        </div>
+      </details>
     </div>
   </section>
 
@@ -138,11 +144,14 @@
     <div class="facts" id="facts"></div>
     <ul class="warn" id="warnings"></ul>
     <div class="panel">
-      <div class="seg" id="mode">
-        <button data-m="cast" class="on">Casting</button>
-        <button data-m="print">Print</button>
+      <div class="seg" id="style">
+        <button data-s="dome" class="on">Domed</button>
+        <button data-s="flat">Flat</button>
       </div>
-      <p class="note" id="modeNote"></p>
+      <div class="ctl" id="bulgeCtl">
+        <label for="bulge">Bulge <output id="bulgeOut"></output></label>
+        <input id="bulge" type="range" min="0" max="8" step="0.1">
+      </div>
       <div class="grid2">
         <div class="ctl">
           <label for="width">Width <span class="u"></span></label>
@@ -152,27 +161,36 @@
           <label for="height">Height <span class="u"></span></label>
           <input id="height" type="number" inputmode="decimal" step="any" min="1">
         </div>
-        <div class="ctl">
-          <label for="thick">Base thickness <span class="u"></span></label>
-          <input id="thick" type="number" inputmode="decimal" step="any" min="0.1">
-        </div>
-        <div class="ctl">
-          <label for="raisedH">Raised shapes <span class="u"></span></label>
-          <input id="raisedH" type="number" inputmode="decimal" step="any" min="0">
-        </div>
-        <div class="ctl">
-          <label for="depth" id="depthLbl">Line depth <span class="u"></span></label>
-          <input id="depth" type="number" inputmode="decimal" step="any" min="0">
-        </div>
       </div>
-      <div class="seg" id="lineKind">
-        <button data-k="cut" class="on">Lines cut in</button>
-        <button data-k="raised">Lines raised</button>
-      </div>
-      <label class="toggle"><input type="checkbox" id="double" checked> <span>Double-sided (mirror the design onto the back)</span></label>
-      <details class="more">
-        <summary>Casting details</summary>
+      <details class="more" id="adv3">
+        <summary>Advanced</summary>
+        <div class="seg" id="mode">
+          <button data-m="cast" class="on">Casting</button>
+          <button data-m="print">Print</button>
+        </div>
+        <p class="note" id="modeNote"></p>
+        <label class="toggle"><input type="checkbox" id="double" checked> <span>Double-sided (mirror the design onto the back)</span></label>
+        <div class="seg" id="lineKind">
+          <button data-k="cut" class="on">Lines cut in</button>
+          <button data-k="raised">Lines raised</button>
+        </div>
         <div class="grid2">
+          <div class="ctl">
+            <label for="thick">Base thickness <span class="u"></span></label>
+            <input id="thick" type="number" inputmode="decimal" step="any" min="0.1">
+          </div>
+          <div class="ctl">
+            <label for="depth" id="depthLbl">Line depth <span class="u"></span></label>
+            <input id="depth" type="number" inputmode="decimal" step="any" min="0">
+          </div>
+          <div class="ctl" id="raisedHCtl">
+            <label for="raisedH">Raised shapes <span class="u"></span></label>
+            <input id="raisedH" type="number" inputmode="decimal" step="any" min="0">
+          </div>
+          <div class="ctl" id="bgCtl">
+            <label for="bgBulge">Background swell (%)</label>
+            <input id="bgBulge" type="number" inputmode="decimal" step="5" min="0" max="150">
+          </div>
           <div class="ctl">
             <label for="draft">Draft angle (°)</label>
             <input id="draft" type="number" inputmode="decimal" step="0.5" min="0" max="10">

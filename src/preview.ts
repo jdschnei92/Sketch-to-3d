@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { toCreasedNormals } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import type { MeshData } from './geom';
 
 export class Preview {
@@ -66,9 +67,9 @@ export class Preview {
     const g = new THREE.BufferGeometry();
     g.setAttribute('position', new THREE.BufferAttribute(m.pos, 3));
     g.setIndex(new THREE.BufferAttribute(m.idx, 1));
-    const flat = g.toNonIndexed();
+    // smooth shading on gentle curves (domes), crisp on real edges
+    const flat = toCreasedNormals(g, Math.PI / 9);
     g.dispose();
-    flat.computeVertexNormals();
     flat.computeBoundingBox();
     const bb = flat.boundingBox!;
     const c = bb.getCenter(new THREE.Vector3());

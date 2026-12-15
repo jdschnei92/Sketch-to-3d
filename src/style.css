@@ -97,3 +97,6 @@ padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-ev
 .camBar .btn{background:#222;color:#fff;border-color:#444;min-width:90px}
 .shutter{width:74px;height:74px;border-radius:50%;border:5px solid #fff;background:var(--acc);cursor:pointer}
 .shutter:active{transform:scale(.94)}
+.btn.wide{width:100%;margin-top:6px}
+.sw.sunk{background:#6c737a}
+#adv2 .row,#adv3 .seg{margin-top:10px}

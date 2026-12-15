@@ -21,6 +21,9 @@ interface Settings {
   thickMM: number;
   depthMM: number;
   raisedMM: number;
+  style: 'dome' | 'flat';
+  bulgeMM: number;
+  bgBulgePct: number;
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -31,7 +34,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -51,7 +54,7 @@ let flat: Gray | null = null;
 let design: Design | null = null;
 const dp: DesignParams = {
   fillMode: 'raised', threshold: 0.6, gapFill: 5, speck: 60, lineBoost: 0, rimPx: 6, smoothPx: 4, snap: true, autoFill: true,
-  tapHoles: [], tapRaise: [], tapFlat: [], roundHoles: [],
+  tapHoles: [], tapRaise: [], tapFlat: [], tapSink: [], roundHoles: [],
 };
 let built: Built | null = null;
 let preview: Preview | null = null;
@@ -127,6 +130,7 @@ async function useImage(src: Blob | HTMLCanvasElement) {
     dp.tapHoles = [];
     dp.tapRaise = [];
     dp.tapFlat = [];
+    dp.tapSink = [];
     dp.roundHoles = [];
     dp.editOuter = null;
     dp.editRaised = null;
@@ -332,7 +336,10 @@ function drawDesign() {
       if (design.holes.d[i]) {
         if (((x + y) >> 2) & 1) (r = 229), (g = 83), (b = 45);
       } else if (design.lines.d[i]) (r = 58), (g = 65), (b = 72);
-      else if (design.raised.d[i]) {
+      else if (design.sunk.d[i]) {
+        const t = 0.9 + 0.1 * sh[i];
+        (r = 108 * t), (g = 115 * t), (b = 122 * t);
+      } else if (design.raised.d[i]) {
         const t = 0.9 + 0.1 * sh[i];
         (r = 228 * t), (g = 231 * t), (b = 234 * t);
       } else if (design.solid.d[i]) {
@@ -349,7 +356,7 @@ function drawDesign() {
   const area = design.solid.d.reduce((a, v) => a + v, 0);
   let hint = '';
   if (area < w * h * 0.01) hint = 'No closed outline found. Try “Close outline gaps” or “Ink darkness”.';
-  else if (tool === 'raise') hint = 'Tap a closed area to raise it as a solid shape, or tap a raised one to flatten it.';
+  else if (tool === 'raise') hint = 'Tap an area: raised, then sunk in, then flat.';
   else if (tool === 'hole') hint = 'Tap a closed area to cut it through. Tap a hole again to fill it.';
   else if (tool === 'round') hint = 'Tap where a round hole should go. Tap it again to remove it.';
   else hint = `${fmtU(S.widthMM)} wide · lines ${design.lines.d.some((v) => v) ? 'found' : 'none found'}`;
@@ -564,14 +571,19 @@ cv.addEventListener('pointerdown', (e) => {
   if (tool === 'raise') {
     if (!design.outer.d[i]) return toast('That spot is outside the piece.');
     const near = (p: Pt) => Math.hypot((p[0] - u) * design!.w, (p[1] - v) * design!.h) < 3;
-    if (design.raised.d[i]) {
+    // each tap steps the area along: raised -> sunk -> flat -> raised
+    const clear = () => {
       dp.tapRaise = dp.tapRaise.filter((p) => !near(p));
-      dp.tapFlat.push([u, v]);
-    } else {
       dp.tapFlat = dp.tapFlat.filter((p) => !near(p));
-      dp.tapRaise.push([u, v]);
-    }
+      dp.tapSink = dp.tapSink!.filter((p) => !near(p));
+    };
+    clear();
+    let msg: string;
+    if (design.sunk.d[i]) (dp.tapFlat.push([u, v]), (msg = 'Flat'));
+    else if (design.raised.d[i]) (dp.tapSink!.push([u, v]), (msg = 'Sunk in'));
+    else (dp.tapRaise.push([u, v]), (msg = 'Raised'));
     rebuildDesign();
+    toast(msg, 1200);
     return;
   }
   if (design.holes.d[i]) {
@@ -641,9 +653,27 @@ for (const id of ['snap', 'autoFill'] as const)
     dp[id] = (e.target as HTMLInputElement).checked;
     rebuildDesign();
   });
+$('btnGoPaper').addEventListener('click', () => {
+  drawView = 'paper';
+  syncDrawView();
+  window.scrollTo({ top: 0 });
+});
+$('btnGoEdit').addEventListener('click', () => {
+  drawView = 'edit';
+  syncDrawView();
+  window.scrollTo({ top: 0 });
+});
+$('btnRoundTool').addEventListener('click', () => {
+  tool = 'round';
+  segSet('tool2', 't', '');
+  $('roundCtl').hidden = false;
+  drawStage();
+  toast('Tap where the round hole should go');
+});
 $('btnClearHoles').addEventListener('click', () => {
   dp.tapRaise = [];
   dp.tapFlat = [];
+  dp.tapSink = [];
   dp.tapHoles = [];
   dp.roundHoles = [];
   rebuildDesign();
@@ -659,7 +689,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -719,6 +749,17 @@ function syncReliefInputs() {
   ($('piece') as HTMLSelectElement).value = S.piece;
   $('pieceCtl').style.visibility = S.doubleSided ? 'visible' : 'hidden';
   segSet('mode', 'm', S.mode);
+  segSet('style', 's', S.style);
+  const bv = S.style === 'dome' ? S.bulgeMM : S.raisedMM;
+  const bs = $('bulge') as HTMLInputElement;
+  if (S.units === 'in') Object.assign(bs, { max: '0.32', step: '0.005' });
+  else Object.assign(bs, { max: '8', step: '0.1' });
+  bs.value = String(+toU(bv).toFixed(3));
+  $('bulge').previousElementSibling!.firstChild!.textContent = S.style === 'dome' ? 'Bulge ' : 'Raised shapes ';
+  $('bulgeOut').textContent = fmtU(bv);
+  $('raisedHCtl').hidden = S.style === 'dome';
+  $('bgCtl').hidden = S.style !== 'dome';
+  ($('bgBulge') as HTMLInputElement).value = String(S.bgBulgePct);
   segSet('lineKind', 'k', S.raised ? 'raised' : 'cut');
   segSet('units', 'u', S.units);
   $('depthLbl').firstChild!.textContent = S.raised ? 'Line height ' : 'Line depth ';
@@ -728,7 +769,6 @@ function syncReliefInputs() {
     S.mode === 'cast'
       ? 'Casting mode: walls get draft so the master releases from the mould, and thin metal is flagged.'
       : 'Print mode: straight walls and finer detail for printing finished pieces directly.';
-  (document.querySelector('details.more summary') as HTMLElement).textContent = S.mode === 'cast' ? 'Casting details' : 'Detail limits';
   ($('bedX') as HTMLInputElement).value = String(S.bed[0]);
   ($('bedY') as HTMLInputElement).value = String(S.bed[1]);
   ($('bedZ') as HTMLInputElement).value = String(S.bed[2]);
@@ -755,6 +795,22 @@ onNum('height', (mm) => (S.widthMM = Math.max(2, mm / aspect())));
 onNum('thick', (mm) => (S.thickMM = Math.max(0.3, mm)));
 onNum('depth', (mm) => (S.depthMM = mm));
 onNum('raisedH', (mm) => (S.raisedMM = mm));
+onNum('bgBulge', (v) => (S.bgBulgePct = Math.min(150, v)), false);
+$('style').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.s) return;
+  S.style = b.dataset.s as any;
+  changed();
+});
+$('bulge').addEventListener('input', (e) => {
+  const v = parseFloat((e.target as HTMLInputElement).value);
+  if (S.style === 'dome') S.bulgeMM = fromU(v);
+  else S.raisedMM = fromU(v);
+  $('bulgeOut').textContent = fmtU(fromU(v));
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
+});
 onNum('minMetal', (mm) => (S.minMetalMM = Math.max(0.1, mm)));
 onNum('minLine', (mm) => (S.minLineMM = Math.max(0.05, mm)));
 onNum('draft', (v) => (S.draftDeg = Math.min(10, v)), false);
@@ -822,7 +878,7 @@ function renderFacts() {
     );
   if (S.thickMM < metal) w.push(`The base is thinner than ${fmtU(metal)}. ${S.mode === 'cast' ? 'Pewter may not fill it.' : 'It may be fragile.'}`);
   const hasLines = design.lines.d.some((v) => v);
-  if (!hasLines) w.push('No inner lines were found, so the piece is a plain shape. Check “Ink darkness” in step 2.');
+  if (!hasLines) w.push('No inner lines were found, so the piece is a plain shape. Check “Ink darkness” under Advanced in step 2.');
   else {
     const thin = thinFraction(design.lines, S.minLineMM / m);
     if (thin > 0.04) {
@@ -833,7 +889,7 @@ function renderFacts() {
           : S.raised
             ? 'pewter may not fill ridges that thin.'
             : 'grooves that thin leave fragile slivers in the mould and may not show in the metal.';
-      w.push(`About ${pct}% of the line work is thinner than ${fmtU(S.minLineMM)}: ${why} Raise “Line width” in step 2, or make the piece bigger.`);
+      w.push(`About ${pct}% of the line work is thinner than ${fmtU(S.minLineMM)}: ${why} Raise “Line width” under Advanced in step 2, or make the piece bigger.`);
     }
   }
   const hm = holeMargin(design);
