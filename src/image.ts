@@ -621,12 +621,24 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
     for (let i = 0; i < n; i++) if (lab[i] >= 0 && sizes[lab[i]] < p.speck) ink.d[i] = 0;
   }
   // coloured-in areas: ink much wider than a pen line
-  const inkEdt = edt((() => { const z = new Uint8Array(n); for (let i = 0; i < n; i++) z[i] = ink.d[i] ? 0 : 1; return z; })(), w, h);
+  // patchy colouring is bridged first, so streaks and missed specks read as one solid area
+  const patch = Math.max(2, Math.max(w, h) * 0.004);
+  const inkC = erode(dilate(ink, patch), patch);
+  const inkEdt = edt((() => { const z = new Uint8Array(n); for (let i = 0; i < n; i++) z[i] = inkC.d[i] ? 0 : 1; return z; })(), w, h);
   const fillR = Math.max(w, h) * 0.011;
   const core: Mask = { w, h, d: new Uint8Array(n) };
   for (let i = 0; i < n; i++) core.d[i] = inkEdt[i] >= fillR ? 1 : 0;
   const filled = dilate(core, fillR + 1);
-  for (let i = 0; i < n; i++) filled.d[i] = filled.d[i] && ink.d[i] ? 1 : 0;
+  for (let i = 0; i < n; i++) filled.d[i] = filled.d[i] && inkC.d[i] ? 1 : 0;
+  // fill small unpainted islands left inside a coloured area
+  {
+    const gapsIn: Mask = { w, h, d: new Uint8Array(n) };
+    for (let i = 0; i < n; i++) gapsIn.d[i] = filled.d[i] ? 0 : 1;
+    const { lab, sizes } = components(gapsIn);
+    const small = fillR * fillR * 6;
+    for (let i = 0; i < n; i++) if (lab[i] >= 0 && sizes[lab[i]] < small) filled.d[i] = 1;
+    for (let i = 0; i < n; i++) if (filled.d[i]) ink.d[i] = 1;
+  }
   // stroke width estimate = 2 * area / perimeter, over pen lines only
   let area = 0, per = 0;
   for (let y = 1; y < h - 1; y++)
@@ -712,6 +724,24 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
   if (p.snap) raised = snapEllipses(raised);
   raised = smoothMask(dilate(raised, strokePx * 1.0 + 0.5), p.smoothPx * 0.6);
   if ((p.fillMode ?? 'raised') === 'raised') for (let i = 0; i < n; i++) if (filled.d[i] && outer.d[i] && !holes.d[i]) raised.d[i] = 1;
+  // a tap right on a coloured or inked area raises (or flattens) that whole area
+  const onInk = (pt: Pt) => {
+    const x = Math.round(pt[0] * w), y = Math.round(pt[1] * h);
+    return x >= 0 && y >= 0 && x < w && y < h && closedSmall.d[y * w + x] ? y * w + x : -1;
+  };
+  if (p.tapRaise.some((q) => onInk(q) >= 0) || p.tapFlat.some((q) => onInk(q) >= 0)) {
+    const area = erode(dilate(closedSmall, patch * 1.5), patch * 1.5);
+    const { lab } = components(area);
+    const lr = new Set<number>(), lf = new Set<number>();
+    for (const q of p.tapRaise) { const i = onInk(q); if (i >= 0 && lab[i] >= 0) lr.add(lab[i]); }
+    for (const q of p.tapFlat) { const i = onInk(q); if (i >= 0 && lab[i] >= 0) lf.add(lab[i]); }
+    for (let i = 0; i < n; i++) {
+      if (lab[i] < 0 || !outer.d[i] || holes.d[i]) continue;
+      if (lr.has(lab[i])) raised.d[i] = 1;
+      else if (lf.has(lab[i])) raised.d[i] = 0;
+    }
+  }
+  raised = erode(dilate(raised, patch * 3), patch * 3); // close small notches between raised parts
   if (p.editRaised) raised = p.editRaised.length ? rasterCurves(p.editRaised, w, h) : { w, h, d: new Uint8Array(n) };
 
   const outsideOuter = new Uint8Array(n);
