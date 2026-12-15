@@ -1,7 +1,7 @@
 import './style.css';
 import {
   autoThreshold, bitmapToImageData, buildDesign, components, Design, DesignParams, detectPaper, flatten,
-  Gray, holeMargin, loadBitmap, Pt, thinFraction, warp,
+  Gray, holeMargin, loadBitmap, maskToControls, Pt, splinePoints, thinFraction, warp,
 } from './image';
 import { buildSolid, Built, freeSolid, initGeom, meshOf, ReliefParams, splitHalves } from './geom';
 import { to3MF, toOBJ, toSTL } from './export';
@@ -55,7 +55,10 @@ const dp: DesignParams = {
 };
 let built: Built | null = null;
 let preview: Preview | null = null;
-let drawView: 'paper' | 'design' = 'design';
+let drawView: 'paper' | 'design' | 'edit' = 'design';
+let editWhat: 'outer' | 'raised' = 'outer';
+let editCtrl: Pt[][] = [];
+const designImg = document.createElement('canvas');
 let tool: 'look' | 'raise' | 'hole' | 'round' = 'look';
 let roundDiaMM = 3;
 let userBoost = 0; // px, from the Line width slider
@@ -125,6 +128,8 @@ async function useImage(src: Blob | HTMLCanvasElement) {
     dp.tapRaise = [];
     dp.tapFlat = [];
     dp.roundHoles = [];
+    dp.editOuter = null;
+    dp.editRaised = null;
     processPaper(true);
     drawView = 'design';
     segSet('drawView', 'v', 'design');
@@ -209,6 +214,8 @@ function processPaper(resetThreshold: boolean) {
   if (!photo) return;
   flat = flatten(warp(photo, corners));
   design = null;
+  dp.editOuter = null; // hand edits belong to the old straightening
+  dp.editRaised = null;
   if (resetThreshold) {
     dp.threshold = autoThreshold(flat);
     ($('thr') as HTMLInputElement).value = String(dp.threshold);
@@ -262,6 +269,7 @@ const rebuildDesignSoon = debounce(rebuildDesign, 120);
 function drawStage() {
   if (!$('s-drawing').classList.contains('on')) return;
   if (drawView === 'paper') drawPaper();
+  else if (drawView === 'edit') drawEdit(true);
   else drawDesign();
 }
 
@@ -334,6 +342,10 @@ function drawDesign() {
       D[j] = r; D[j + 1] = g; D[j + 2] = b; D[j + 3] = 255;
     }
   ctx.putImageData(img, 0, 0);
+  designImg.width = w;
+  designImg.height = h;
+  designImg.getContext('2d')!.drawImage(cv, 0, 0);
+  if (drawView === 'edit') return;
   const area = design.solid.d.reduce((a, v) => a + v, 0);
   let hint = '';
   if (area < w * h * 0.01) hint = 'No closed outline found. Try “Close outline gaps” or “Ink darkness”.';
@@ -359,12 +371,14 @@ function syncDrawView() {
   segSet('drawView', 'v', drawView);
   $('paperPanel').hidden = drawView !== 'paper';
   $('designPanel').hidden = drawView !== 'design';
+  $('editPanel').hidden = drawView !== 'edit';
+  if (drawView === 'edit') startEdit();
   drawStage();
 }
 $('drawView').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest('button');
   if (!b?.dataset.v) return;
-  if (drawView === 'paper' && b.dataset.v === 'design') processPaper(false);
+  if (drawView === 'paper' && b.dataset.v !== 'paper') processPaper(false);
   drawView = b.dataset.v as any;
   syncDrawView();
 });
@@ -392,6 +406,134 @@ $('tool2').addEventListener('click', (e) => {
   drawStage();
 });
 
+// ---------- outline editor ----------
+function startEdit() {
+  if (!design) return;
+  segSet('editWhat', 'e', editWhat);
+  const saved = editWhat === 'outer' ? dp.editOuter : dp.editRaised;
+  editCtrl = saved ? saved.map((l) => l.map((p) => [...p] as Pt)) : maskToControls(editWhat === 'outer' ? design.outer : design.raised);
+}
+function drawEdit(full = false) {
+  if (!design) return;
+  if (full || designImg.width !== design.w) drawDesign();
+  else {
+    if (cv.width !== design.w) fitCanvas(design.w, design.h);
+    ctx.drawImage(designImg, 0, 0);
+  }
+  ctx.fillStyle = '#0006';
+  ctx.fillRect(0, 0, cv.width, cv.height);
+  const W = cv.width, H = cv.height;
+  const col = editWhat === 'outer' ? '#e5532d' : '#3fb6ff';
+  ctx.lineWidth = cssToCanvas(2.5);
+  ctx.strokeStyle = col;
+  for (const loop of editCtrl) {
+    const pts = splinePoints(loop);
+    ctx.beginPath();
+    pts.forEach(([u, v], i) => (i ? ctx.lineTo(u * W, v * H) : ctx.moveTo(u * W, v * H)));
+    ctx.closePath();
+    ctx.stroke();
+  }
+  const r = cssToCanvas(7);
+  for (const loop of editCtrl)
+    for (const [u, v] of loop) {
+      ctx.beginPath();
+      ctx.arc(u * W, v * H, r, 0, Math.PI * 2);
+      ctx.fillStyle = '#fff';
+      ctx.fill();
+      ctx.lineWidth = cssToCanvas(2);
+      ctx.strokeStyle = col;
+      ctx.stroke();
+    }
+  $('hint2').textContent = editCtrl.length
+    ? `${editCtrl.reduce((a, l) => a + l.length, 0)} points`
+    : editWhat === 'raised' ? 'No raised shapes. Turn on “Fill closed shapes” or use Raise / flatten.' : 'No outline found.';
+}
+function commitEdit() {
+  const copy = editCtrl.filter((l) => l.length >= 3).map((l) => l.map((p) => [...p] as Pt));
+  if (editWhat === 'outer') dp.editOuter = copy;
+  else dp.editRaised = copy;
+  rebuildDesign();
+}
+$('editWhat').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.e) return;
+  editWhat = b.dataset.e as any;
+  startEdit();
+  drawEdit();
+});
+$('btnEditReset').addEventListener('click', () => {
+  if (editWhat === 'outer') dp.editOuter = null;
+  else dp.editRaised = null;
+  rebuildDesign();
+  startEdit();
+  drawEdit(true);
+});
+$('btnEditDone').addEventListener('click', () => {
+  drawView = 'design';
+  syncDrawView();
+});
+let editDrag: { li: number; pi: number } | null = null;
+let holdTimer: any = null;
+let downAt: [number, number] = [0, 0];
+function editPointerDown(e: PointerEvent) {
+  const [x, y] = canvasPt(e);
+  const W = cv.width, H = cv.height;
+  const grab = cssToCanvas(24);
+  let best: { li: number; pi: number } | null = null, bd = Infinity;
+  editCtrl.forEach((l, li) => l.forEach(([u, v], pi) => {
+    const d = Math.hypot(u * W - x, v * H - y);
+    if (d < bd) (bd = d), (best = { li, pi });
+  }));
+  downAt = [x, y];
+  if (best && bd < grab) {
+    editDrag = best;
+    cv.setPointerCapture(e.pointerId);
+    clearTimeout(holdTimer);
+    const target = best as { li: number; pi: number };
+    holdTimer = setTimeout(() => {
+      const loop = editCtrl[target.li];
+      if (loop.length > 3) {
+        loop.splice(target.pi, 1);
+        editDrag = null;
+        drawEdit();
+        commitEdit();
+        toast('Point removed');
+      }
+    }, 550);
+    return;
+  }
+  // tap near the curve: add a point there
+  let ins: { li: number; at: number } | null = null, id = Infinity;
+  editCtrl.forEach((l, li) => {
+    const pts = splinePoints(l);
+    pts.forEach(([u, v], k) => {
+      const d = Math.hypot(u * W - x, v * H - y);
+      if (d < id) (id = d), (ins = { li, at: Math.floor(k / 12) + 1 });
+    });
+  });
+  if (ins && id < cssToCanvas(18)) {
+    const t = ins as { li: number; at: number };
+    editCtrl[t.li].splice(t.at, 0, [x / W, y / H]);
+    editDrag = { li: t.li, pi: t.at };
+    cv.setPointerCapture(e.pointerId);
+    drawEdit();
+  }
+}
+function editPointerMove(e: PointerEvent) {
+  if (!editDrag) return;
+  const [x, y] = canvasPt(e);
+  if (Math.hypot(x - downAt[0], y - downAt[1]) > cssToCanvas(6)) clearTimeout(holdTimer);
+  editCtrl[editDrag.li][editDrag.pi] = [Math.min(1, Math.max(0, x / cv.width)), Math.min(1, Math.max(0, y / cv.height))];
+  drawEdit();
+}
+function editPointerUp() {
+  clearTimeout(holdTimer);
+  if (editDrag) {
+    editDrag = null;
+    commitEdit();
+  }
+}
+
 // pointer handling on the stage canvas
 let dragIdx = -1;
 function canvasPt(e: PointerEvent): [number, number] {
@@ -399,6 +541,7 @@ function canvasPt(e: PointerEvent): [number, number] {
   return [((e.clientX - r.left) / r.width) * cv.width, ((e.clientY - r.top) / r.height) * cv.height];
 }
 cv.addEventListener('pointerdown', (e) => {
+  if (drawView === 'edit') return editPointerDown(e);
   const [x, y] = canvasPt(e);
   if (drawView === 'paper') {
     const rr = cssToCanvas(34);
@@ -458,6 +601,7 @@ cv.addEventListener('pointerdown', (e) => {
   }
 });
 cv.addEventListener('pointermove', (e) => {
+  if (drawView === 'edit') return editPointerMove(e);
   if (dragIdx < 0 || !photo) return;
   const [x, y] = canvasPt(e);
   corners[dragIdx] = [
@@ -466,7 +610,10 @@ cv.addEventListener('pointermove', (e) => {
   ];
   drawPaper();
 });
-const endDrag = () => (dragIdx = -1);
+const endDrag = () => {
+  dragIdx = -1;
+  if (drawView === 'edit') editPointerUp();
+};
 cv.addEventListener('pointerup', endDrag);
 cv.addEventListener('pointercancel', endDrag);
 

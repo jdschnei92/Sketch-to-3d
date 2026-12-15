@@ -50,6 +50,7 @@
     <div class="seg" id="drawView">
       <button data-v="paper">Paper corners</button>
       <button data-v="design" class="on">Design</button>
+      <button data-v="edit">Edit outline</button>
     </div>
     <div class="stage" id="stage2">
       <canvas id="cv2"></canvas>
@@ -61,6 +62,17 @@
         <button class="btn" id="btnAuto">Find paper</button>
         <button class="btn" id="btnWhole">Use whole photo</button>
         <button class="btn primary" id="btnCornersDone">Done</button>
+      </div>
+    </div>
+    <div class="panel" id="editPanel" hidden>
+      <div class="seg" id="editWhat">
+        <button data-e="outer" class="on">Outline</button>
+        <button data-e="raised">Raised shapes</button>
+      </div>
+      <p class="note">Drag a point to reshape the curve. Tap the curve to add a point. Press and hold a point to delete it.</p>
+      <div class="row">
+        <button class="btn" id="btnEditReset">Undo my edits</button>
+        <button class="btn primary" id="btnEditDone">Done</button>
       </div>
     </div>
     <div class="panel" id="designPanel">

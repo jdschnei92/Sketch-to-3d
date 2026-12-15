@@ -391,6 +391,8 @@ export interface DesignParams {
   tapRaise: Pt[]; // areas forced raised
   tapFlat: Pt[]; // areas forced flat
   roundHoles: { c: Pt; rPx: number }[]; // round holes, centre normalized, radius px
+  editOuter?: Pt[][] | null; // hand-edited outline: closed curves of control points, normalized
+  editRaised?: Pt[][] | null; // hand-edited raised shapes
 }
 
 export interface Design {
@@ -538,6 +540,70 @@ function regionAt(lab: Int32Array, w: number, h: number, [u, v]: Pt, reach = 12)
   return -1;
 }
 
+/** Closed Catmull-Rom curve through control points, sampled. */
+export function splinePoints(ctrl: Pt[], perSeg = 12): Pt[] {
+  const n = ctrl.length;
+  if (n < 3) return ctrl.slice();
+  const out: Pt[] = [];
+  for (let i = 0; i < n; i++) {
+    const p0 = ctrl[(i - 1 + n) % n], p1 = ctrl[i], p2 = ctrl[(i + 1) % n], p3 = ctrl[(i + 2) % n];
+    for (let k = 0; k < perSeg; k++) {
+      const t = k / perSeg, t2 = t * t, t3 = t2 * t;
+      out.push([
+        0.5 * (2 * p1[0] + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3),
+        0.5 * (2 * p1[1] + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3),
+      ]);
+    }
+  }
+  return out;
+}
+
+/** Fill closed curves (normalized control points) into a mask, even-odd. */
+export function rasterCurves(curves: Pt[][], w: number, h: number): Mask {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const g = c.getContext('2d', { willReadFrequently: true })!;
+  g.fillStyle = '#000';
+  g.beginPath();
+  for (const ctrl of curves) {
+    const pts = splinePoints(ctrl);
+    pts.forEach(([u, v], i) => (i ? g.lineTo(u * w, v * h) : g.moveTo(u * w, v * h)));
+    g.closePath();
+  }
+  g.fill('evenodd');
+  const a = g.getImageData(0, 0, w, h).data;
+  const d = new Uint8Array(w * h);
+  for (let i = 0; i < d.length; i++) d[i] = a[i * 4 + 3] > 127 ? 1 : 0;
+  return { w, h, d };
+}
+
+/** Editable control points for a mask's outlines (normalized), largest first. */
+export function maskToControls(m: Mask, maxPts = 48): Pt[][] {
+  const loops = contours(m)
+    .map((l) => ({ l, a: Math.abs(loopArea(l)) }))
+    .filter((o) => o.a > m.w * m.h * 0.0004)
+    .sort((x, y) => y.a - x.a)
+    .slice(0, 12);
+  return loops.map(({ l }) => {
+    let tol = Math.max(1.5, Math.max(m.w, m.h) * 0.004);
+    let s = simplifyLoop(l, tol);
+    while (s.length > maxPts) {
+      tol *= 1.4;
+      s = simplifyLoop(l, tol);
+    }
+    // drop points crowded together so each handle can be grabbed
+    const gap = Math.max(m.w, m.h) * 0.025;
+    const kept: Pt[] = [];
+    for (const q of s) {
+      const last = kept[kept.length - 1];
+      if (!last || Math.hypot(q[0] - last[0], q[1] - last[1]) >= gap) kept.push(q);
+    }
+    while (kept.length > 3 && Math.hypot(kept[0][0] - kept[kept.length - 1][0], kept[0][1] - kept[kept.length - 1][1]) < gap) kept.pop();
+    return (kept.length >= 3 ? kept : s).map(([x, y]) => [x / m.w, y / m.h] as Pt);
+  });
+}
+
 export function buildDesign(flat: Gray, p: DesignParams): Design {
   const { w, h } = flat;
   const n = w * h;
@@ -594,6 +660,7 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
   }
   outer = smoothMask(dilate(erode(outer, 1), 1), p.smoothPx);
   if (p.snap) outer = snapEllipses(outer, 400);
+  if (p.editOuter?.length) outer = rasterCurves(p.editOuter, w, h);
 
   // closed areas inside the piece
   const open: Mask = { w, h, d: new Uint8Array(n) };
@@ -634,6 +701,7 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
   for (let i = 0; i < n; i++) if (regions[i] >= 0 && state[regions[i]] === 1) raised.d[i] = 1;
   if (p.snap) raised = snapEllipses(raised);
   raised = smoothMask(dilate(raised, strokePx * 1.0 + 0.5), p.smoothPx * 0.6);
+  if (p.editRaised) raised = p.editRaised.length ? rasterCurves(p.editRaised, w, h) : { w, h, d: new Uint8Array(n) };
 
   const outsideOuter = new Uint8Array(n);
   for (let i = 0; i < n; i++) outsideOuter[i] = outer.d[i] ? 0 : 1;
