@@ -32,7 +32,8 @@
       <h1>Turn a drawing into a casting master</h1>
       <p>Draw with a dark pen on white paper, close the outline, then take a photo from straight above in even light.</p>
       <div class="bigbtns">
-        <label class="btn primary big"><input id="inCamera" type="file" accept="image/*" capture="environment" hidden>Take a photo</label>
+        <button class="btn primary big" id="btnCamera">Take a photo</button>
+        <input id="inCamera" type="file" accept="image/*" capture="environment" hidden>
         <label class="btn big"><input id="inGallery" type="file" accept="image/*" hidden>Choose from gallery</label>
         <button id="btnSample" class="btn ghost">Try a sample drawing</button>
       </div>
@@ -219,6 +220,15 @@
   </form>
 </dialog>
 
+<div class="cam" id="cam" hidden>
+  <video id="camVideo" playsinline muted autoplay></video>
+  <p class="camHint">Hold the phone straight above the paper</p>
+  <div class="camBar">
+    <button class="btn" id="camCancel">Cancel</button>
+    <button class="shutter" id="camShoot" aria-label="Take photo"></button>
+    <button class="btn" id="camTorch" hidden>Light</button>
+  </div>
+</div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 <script type="module" src="/src/main.ts"></script>
 </body>

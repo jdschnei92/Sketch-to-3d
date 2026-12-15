@@ -138,6 +138,67 @@ for (const id of ['inCamera', 'inGallery']) {
 }
 $('btnSample').addEventListener('click', () => useImage(sampleCanvas()));
 
+// in-app camera: opens the rear camera directly (some phones send a file input's camera request to the gallery)
+let camStream: MediaStream | null = null;
+function closeCam() {
+  camStream?.getTracks().forEach((t) => t.stop());
+  camStream = null;
+  $('cam').hidden = true;
+}
+$('btnCamera').addEventListener('click', async () => {
+  const md = navigator.mediaDevices;
+  if (!md?.getUserMedia) return $('inCamera').click();
+  try {
+    camStream = await md.getUserMedia({
+      audio: false,
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 3840 }, height: { ideal: 2160 } },
+    });
+  } catch (err) {
+    console.warn(err);
+    const name = (err as Error).name;
+    if (name === 'NotAllowedError') toast('Camera permission was refused. Allow it in the browser’s site settings, or use Choose from gallery.', 5000);
+    else $('inCamera').click();
+    return;
+  }
+  const v = $('camVideo') as HTMLVideoElement;
+  v.srcObject = camStream;
+  $('cam').hidden = false;
+  try { await v.play(); } catch { /* autoplay muted should work */ }
+  const track = camStream.getVideoTracks()[0];
+  const caps = (track.getCapabilities?.() ?? {}) as any;
+  $('camTorch').hidden = !caps.torch;
+  try {
+    if (caps.focusMode?.includes('continuous')) await track.applyConstraints({ advanced: [{ focusMode: 'continuous' } as any] });
+  } catch { /* optional */ }
+});
+let torchOn = false;
+$('camTorch').addEventListener('click', async () => {
+  const track = camStream?.getVideoTracks()[0];
+  if (!track) return;
+  torchOn = !torchOn;
+  try { await track.applyConstraints({ advanced: [{ torch: torchOn } as any] }); } catch { /* not supported */ }
+});
+$('camCancel').addEventListener('click', closeCam);
+$('camShoot').addEventListener('click', async () => {
+  const v = $('camVideo') as HTMLVideoElement;
+  const track = camStream?.getVideoTracks()[0];
+  let shot: Blob | HTMLCanvasElement | null = null;
+  // a full-resolution still where the browser supports it
+  const IC = (window as any).ImageCapture;
+  if (IC && track) {
+    try { shot = await new IC(track).takePhoto(); } catch { shot = null; }
+  }
+  if (!shot) {
+    const c = document.createElement('canvas');
+    c.width = v.videoWidth;
+    c.height = v.videoHeight;
+    c.getContext('2d')!.drawImage(v, 0, 0);
+    shot = c;
+  }
+  closeCam();
+  useImage(shot);
+});
+
 function processPaper(resetThreshold: boolean) {
   if (!photo) return;
   flat = flatten(warp(photo, corners));
