@@ -152,6 +152,12 @@
         <label for="bulge">Bulge <output id="bulgeOut"></output></label>
         <input id="bulge" type="range" min="0" max="8" step="0.1">
       </div>
+      <label class="toggle"><input type="checkbox" id="aiOn"> <span>AI depth (free, runs on this phone)</span></label>
+      <div class="ctl" id="aiCtl" hidden>
+        <label for="aiAmt">AI depth <output id="aiOut"></output></label>
+        <input id="aiAmt" type="range" min="0" max="6" step="0.1">
+      </div>
+      <p class="note" id="aiNote" hidden></p>
       <div class="grid2">
         <div class="ctl">
           <label for="width">Width <span class="u"></span></label>
@@ -186,6 +192,10 @@
           <div class="ctl" id="raisedHCtl">
             <label for="raisedH">Raised shapes <span class="u"></span></label>
             <input id="raisedH" type="number" inputmode="decimal" step="any" min="0">
+          </div>
+          <div class="ctl">
+            <label for="shade">Shading as height <span class="u"></span></label>
+            <input id="shade" type="number" inputmode="decimal" step="any" min="0">
           </div>
           <div class="ctl" id="bgCtl">
             <label for="bgBulge">Background swell (%)</label>

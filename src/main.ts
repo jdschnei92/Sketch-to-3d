@@ -7,6 +7,7 @@ import { buildSolid, Built, freeSolid, initGeom, meshOf, ReliefParams, splitHalv
 import { to3MF, toOBJ, toSTL } from './export';
 import { Preview } from './preview';
 import { sampleCanvas } from './sample';
+import { aiDepth } from './ai';
 
 declare const __APP_VERSION__: string;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -24,6 +25,9 @@ interface Settings {
   style: 'dome' | 'flat';
   bulgeMM: number;
   bgBulgePct: number;
+  aiOn: boolean;
+  aiMM: number;
+  shadeMM: number;
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -34,7 +38,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, aiMM: 2, shadeMM: 0, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -110,6 +114,7 @@ function go(step: 'photo' | 'drawing' | 'relief') {
   window.scrollTo({ top: 0 });
   if (step === 'drawing') requestAnimationFrame(drawStage);
   if (step === 'relief') {
+    ensureAI();
     if (!preview) preview = new Preview($('viewer'));
     requestAnimationFrame(() => preview!.resize());
     rebuildSolid();
@@ -689,7 +694,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -760,6 +765,14 @@ function syncReliefInputs() {
   $('raisedHCtl').hidden = S.style === 'dome';
   $('bgCtl').hidden = S.style !== 'dome';
   ($('bgBulge') as HTMLInputElement).value = String(S.bgBulgePct);
+  ($('aiOn') as HTMLInputElement).checked = S.aiOn;
+  $('aiCtl').hidden = !S.aiOn;
+  const as = $('aiAmt') as HTMLInputElement;
+  if (S.units === 'in') Object.assign(as, { max: '0.24', step: '0.005' });
+  else Object.assign(as, { max: '6', step: '0.1' });
+  as.value = String(+toU(S.aiMM).toFixed(3));
+  $('aiOut').textContent = fmtU(S.aiMM);
+  setNum('shade', S.shadeMM);
   segSet('lineKind', 'k', S.raised ? 'raised' : 'cut');
   segSet('units', 'u', S.units);
   $('depthLbl').firstChild!.textContent = S.raised ? 'Line height ' : 'Line depth ';
@@ -774,6 +787,97 @@ function syncReliefInputs() {
   ($('bedZ') as HTMLInputElement).value = String(S.bed[2]);
 }
 
+// ---- extra height: free on-device AI depth + pencil shading ----
+let aiFor: Gray | null = null;
+let aiMap: Float32Array | null = null;
+let aiBusy = false;
+function boxBlur(src: Float32Array, w: number, h: number, r: number): Float32Array {
+  const a = new Float32Array(src), b = new Float32Array(w * h);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let y = 0; y < h; y++) {
+      let acc = 0, cnt = 0;
+      for (let x = -r; x < w + r; x++) {
+        if (x + r < w) (acc += a[y * w + x + r]), cnt++;
+        if (x - r - 1 >= 0) (acc -= a[y * w + x - r - 1]), cnt--;
+        if (x >= 0 && x < w) b[y * w + x] = acc / cnt;
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let acc = 0, cnt = 0;
+      for (let y = -r; y < h + r; y++) {
+        if (y + r < h) (acc += b[(y + r) * w + x]), cnt++;
+        if (y - r - 1 >= 0) (acc -= b[(y - r - 1) * w + x]), cnt--;
+        if (y >= 0 && y < h) a[y * w + x] = acc / cnt;
+      }
+    }
+  }
+  return a;
+}
+/** Stretch a map to 0..1 over the piece (2nd to 98th percentile). */
+function normalizeIn(m: Float32Array, solid: Uint8Array): Float32Array {
+  const vals: number[] = [];
+  for (let i = 0; i < m.length; i += 7) if (solid[i]) vals.push(m[i]);
+  if (!vals.length) return m;
+  vals.sort((p, q) => p - q);
+  const lo = vals[Math.floor(vals.length * 0.02)], hi = vals[Math.floor(vals.length * 0.98)];
+  const out = new Float32Array(m.length);
+  const k = hi > lo ? 1 / (hi - lo) : 0;
+  for (let i = 0; i < m.length; i++) out[i] = Math.max(0, Math.min(1, (m[i] - lo) * k));
+  return out;
+}
+function extraHeight(): Float32Array | null {
+  if (!design || !flat || flat.w !== design.w || flat.h !== design.h) return null;
+  const useAI = S.aiOn && aiMap && aiFor === flat && S.aiMM > 0;
+  if (!useAI && !(S.shadeMM > 0)) return null;
+  const n = design.w * design.h;
+  const out = new Float32Array(n);
+  const r = Math.max(1, Math.round(Math.max(design.w, design.h) * 0.004));
+  if (useAI) {
+    const a = normalizeIn(boxBlur(aiMap!, design.w, design.h, r), design.solid.d);
+    for (let i = 0; i < n; i++) out[i] += a[i] * S.aiMM;
+  }
+  if (S.shadeMM > 0) {
+    // darker pencil shading rises; pen lines are blurred away into soft tone
+    const dark = new Float32Array(n);
+    for (let i = 0; i < n; i++) dark[i] = 1 - flat.d[i];
+    const sh = normalizeIn(boxBlur(dark, design.w, design.h, r * 4), design.solid.d);
+    for (let i = 0; i < n; i++) out[i] += sh[i] * S.shadeMM;
+  }
+  return out;
+}
+async function ensureAI() {
+  if (!S.aiOn || !flat || (aiFor === flat && aiMap) || aiBusy) return;
+  aiBusy = true;
+  const note = $('aiNote');
+  note.hidden = false;
+  note.textContent = 'Starting AI depth… the first time it downloads about 27 MB, then it works offline.';
+  const g = flat;
+  try {
+    const m = await aiDepth(g, (pct) => (note.textContent = `Downloading AI depth model… ${pct}%`));
+    aiMap = m;
+    aiFor = g;
+    note.hidden = true;
+    solidDirty = true;
+    rebuildSolidSoon();
+  } catch (e) {
+    console.error(e);
+    note.textContent = 'AI depth could not start (it needs internet the first time). Everything else still works.';
+  } finally {
+    aiBusy = false;
+  }
+}
+$('aiOn').addEventListener('change', (e) => {
+  S.aiOn = (e.target as HTMLInputElement).checked;
+  changed();
+  ensureAI();
+});
+$('aiAmt').addEventListener('input', (e) => {
+  S.aiMM = fromU(parseFloat((e.target as HTMLInputElement).value));
+  $('aiOut').textContent = fmtU(S.aiMM);
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
+});
 function changed(rebuildDesignToo = false) {
   save();
   syncReliefInputs();
@@ -795,6 +899,7 @@ onNum('height', (mm) => (S.widthMM = Math.max(2, mm / aspect())));
 onNum('thick', (mm) => (S.thickMM = Math.max(0.3, mm)));
 onNum('depth', (mm) => (S.depthMM = mm));
 onNum('raisedH', (mm) => (S.raisedMM = mm));
+onNum('shade', (mm) => (S.shadeMM = mm));
 onNum('bgBulge', (v) => (S.bgBulgePct = Math.min(150, v)), false);
 $('style').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest('button');
