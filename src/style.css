@@ -56,7 +56,7 @@ input[type=number],input[type=text],select{width:100%;min-height:44px;padding:8p
 .toggle input{width:22px;height:22px;accent-color:var(--acc)}
 .legend{display:flex;gap:8px 14px;flex-wrap:wrap;align-items:center;color:var(--mute);font-size:14px;margin-top:10px}
 .sw{display:inline-block;width:14px;height:14px;border-radius:4px;margin-right:-8px;vertical-align:-2px}
-.sw.solid{background:#b9bec3}.sw.line{background:#3a4148}.sw.hole{background:repeating-linear-gradient(45deg,#e5532d 0 3px,#2a3238 3px 6px)}
+.sw.solid{background:#9ea4aa}.sw.raised{background:#e4e7ea}.sw.line{background:#3a4148}.sw.hole{background:repeating-linear-gradient(45deg,#e5532d 0 3px,#2a3238 3px 6px)}
 .viewer{position:relative;height:min(56vh,520px);background:radial-gradient(ellipse at 50% 35%,#3b4852,#141b20 75%);touch-action:none}
 .viewer canvas{width:100%!important;height:100%!important;display:block}
 .views{position:absolute;right:10px;top:10px;display:flex;gap:6px}

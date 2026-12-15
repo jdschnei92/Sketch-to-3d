@@ -91,7 +91,11 @@ export function detectPaper(img: ImageData): Pt[] {
   const small = new Float32Array(w * h);
   for (let y = 0; y < h; y++)
     for (let x = 0; x < w; x++) small[y * w + x] = g.d[Math.floor(y / s) * g.w + Math.floor(x / s)];
-  const th = otsu(small);
+  // paper vs background: Otsu, then lowered toward the dark class so shadowed paper still counts as paper
+  const t0 = otsu(small);
+  let sd = 0, nd = 0;
+  for (const v of small) if (v < t0) (sd += v), nd++;
+  const th = nd ? (sd / nd) * 0.4 + t0 * 0.6 : t0;
   const bright = new Uint8Array(w * h);
   for (let i = 0; i < bright.length; i++) bright[i] = small[i] > th ? 1 : 0;
   // largest bright component
@@ -375,11 +379,17 @@ export function components(m: Mask): { lab: Int32Array; sizes: number[] } {
 
 export interface DesignParams {
   threshold: number; // ink if flattened value < threshold
-  gapFill: number; // px radius used to close gaps in the outline
+  gapFill: number; // px radius used to close gaps in the outline (minimum; raised automatically if nothing encloses)
   speck: number; // remove ink blobs smaller than this many px
   lineBoost: number; // px to thicken (+) or thin (-) the inner lines
+  minLinePx?: number; // thicken inner lines to at least this width
   rimPx: number; // extra solid rim inside the outline, px
+  smoothPx: number; // smoothing radius for outline and shapes, px
+  snap: boolean; // snap near-circles and ovals to clean shapes
+  autoFill: boolean; // raise closed shapes inside the piece (all but the main background area)
   tapHoles: Pt[]; // normalized (0..1) seed points of areas to cut through
+  tapRaise: Pt[]; // areas forced raised
+  tapFlat: Pt[]; // areas forced flat
   roundHoles: { c: Pt; rPx: number }[]; // round holes, centre normalized, radius px
 }
 
@@ -389,43 +399,110 @@ export interface Design {
   ink: Mask;
   solid: Mask; // silhouette minus holes
   lines: Mask; // inner lines (grooves / ridges)
+  raised: Mask; // filled shapes standing proud of the base
   holes: Mask;
   outer: Mask; // silhouette without user holes
+  regions: Int32Array; // closed areas inside the piece (-1 = none)
   strokePx: number;
+  gapUsed: number;
+  lineBoostUsed: number;
   bbox: { x0: number; y0: number; x1: number; y1: number };
   distOuter: Float32Array; // px distance to outside (ignores holes)
   tapRegions: number; // how many tap holes resolved
 }
 
-export function buildDesign(flat: Gray, p: DesignParams): Design {
-  const { w, h } = flat;
-  const n = w * h;
-  let ink: Mask = { w, h, d: new Uint8Array(n) };
-  const border = Math.round(Math.max(w, h) * 0.012);
-  for (let y = border; y < h - border; y++)
-    for (let x = border; x < w - border; x++) {
-      const i = y * w + x;
-      ink.d[i] = flat.d[i] < p.threshold ? 1 : 0;
+/** Gaussian-ish blur (3 box passes) of a mask, re-thresholded at 0.5. */
+export function smoothMask(m: Mask, r: number): Mask {
+  if (r < 0.75) return m;
+  const { w, h } = m;
+  let a = new Float32Array(m.d.length);
+  for (let i = 0; i < a.length; i++) a[i] = m.d[i];
+  const k = Math.max(1, Math.round(r * 0.8));
+  const tmp = new Float32Array(a.length);
+  for (let pass = 0; pass < 3; pass++) {
+    for (let y = 0; y < h; y++) {
+      let s = 0;
+      const row = y * w;
+      for (let x = -k; x <= k; x++) s += a[row + Math.min(w - 1, Math.max(0, x))];
+      for (let x = 0; x < w; x++) {
+        tmp[row + x] = s / (2 * k + 1);
+        s += a[row + Math.min(w - 1, x + k + 1)] - a[row + Math.max(0, x - k)];
+      }
     }
-  // remove specks
-  if (p.speck > 0) {
-    const { lab, sizes } = components(ink);
-    for (let i = 0; i < n; i++) if (lab[i] >= 0 && sizes[lab[i]] < p.speck) ink.d[i] = 0;
+    for (let x = 0; x < w; x++) {
+      let s = 0;
+      for (let y = -k; y <= k; y++) s += tmp[Math.min(h - 1, Math.max(0, y)) * w + x];
+      for (let y = 0; y < h; y++) {
+        a[y * w + x] = s / (2 * k + 1);
+        s += tmp[Math.min(h - 1, y + k + 1) * w + x] - tmp[Math.max(0, y - k) * w + x];
+      }
+    }
   }
-  // stroke width estimate = 2 * area / perimeter
-  let area = 0,
-    per = 0;
-  for (let y = 1; y < h - 1; y++)
-    for (let x = 1; x < w - 1; x++) {
-      const i = y * w + x;
-      if (!ink.d[i]) continue;
-      area++;
-      if (!ink.d[i - 1] || !ink.d[i + 1] || !ink.d[i - w] || !ink.d[i + w]) per++;
-    }
-  const strokePx = area ? Math.max(1, (2 * area) / Math.max(1, per)) : 2;
+  const d = new Uint8Array(m.d.length);
+  for (let i = 0; i < d.length; i++) d[i] = a[i] >= 0.5 ? 1 : 0;
+  return { w, h, d };
+}
 
-  // close gaps, then flood the outside from the border
-  const closed = p.gapFill > 0 ? erode(dilate(ink, p.gapFill), p.gapFill) : ink;
+/** Replace each component that is close to an ellipse with a clean ellipse. */
+export function snapEllipses(m: Mask, minPx = 60, iouMin = 0.93): Mask {
+  const { w, h } = m;
+  const { lab, sizes } = components(m);
+  const out: Mask = { w, h, d: new Uint8Array(m.d) };
+  const S = sizes.map(() => ({ n: 0, sx: 0, sy: 0, sxx: 0, syy: 0, sxy: 0, x0: w, y0: h, x1: 0, y1: 0 }));
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const L = lab[y * w + x];
+      if (L < 0) continue;
+      const s = S[L];
+      s.n++; s.sx += x; s.sy += y; s.sxx += x * x; s.syy += y * y; s.sxy += x * y;
+      if (x < s.x0) s.x0 = x; if (x > s.x1) s.x1 = x; if (y < s.y0) s.y0 = y; if (y > s.y1) s.y1 = y;
+    }
+  S.forEach((s, L) => {
+    if (s.n < minPx) return;
+    const cx = s.sx / s.n, cy = s.sy / s.n;
+    const a = s.sxx / s.n - cx * cx, c = s.syy / s.n - cy * cy, b = s.sxy / s.n - cx * cy;
+    const tr = a + c, det = a * c - b * b;
+    const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+    const l1 = tr / 2 + disc, l2 = tr / 2 - disc;
+    if (l2 <= 0) return;
+    let R1 = 2 * Math.sqrt(l1), R2 = 2 * Math.sqrt(l2);
+    // keep the area: scale radii so the ellipse holds as many pixels as the shape
+    const f = Math.sqrt(s.n / (Math.PI * R1 * R2));
+    R1 *= f; R2 *= f;
+    // a near-circle becomes a true circle
+    if (R2 / R1 > 0.94) R1 = R2 = Math.sqrt(R1 * R2);
+    const th = 0.5 * Math.atan2(2 * b, a - c);
+    const ct = Math.cos(th), st = Math.sin(th);
+    const pad = Math.ceil(Math.max(R1, R2)) + 2;
+    const X0 = Math.max(0, Math.floor(cx - pad)), X1 = Math.min(w - 1, Math.ceil(cx + pad));
+    const Y0 = Math.max(0, Math.floor(cy - pad)), Y1 = Math.min(h - 1, Math.ceil(cy + pad));
+    const inE = (x: number, y: number) => {
+      const dx = x - cx, dy = y - cy;
+      const u = dx * ct + dy * st, v = -dx * st + dy * ct;
+      return (u * u) / (R1 * R1) + (v * v) / (R2 * R2) <= 1;
+    };
+    let inter = 0, uni = 0;
+    for (let y = Y0; y <= Y1; y++)
+      for (let x = X0; x <= X1; x++) {
+        const A = lab[y * w + x] === L, B = inE(x, y);
+        if (A && B) inter++;
+        if (A || B) uni++;
+      }
+    if (uni === 0 || inter / uni < iouMin) return;
+    for (let y = Y0; y <= Y1; y++)
+      for (let x = X0; x <= X1; x++) {
+        const i = y * w + x;
+        if (lab[i] === L) out.d[i] = 0;
+      }
+    for (let y = Y0; y <= Y1; y++)
+      for (let x = X0; x <= X1; x++) if (inE(x, y)) out.d[y * w + x] = 1;
+  });
+  return out;
+}
+
+function floodOutside(closed: Mask): Mask {
+  const { w, h } = closed;
+  const n = w * h;
   const outside = new Uint8Array(n);
   const st: number[] = [];
   const push = (i: number) => {
@@ -444,50 +521,105 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
     if (q >= w) push(q - w);
     if (q < n - w) push(q + w);
   }
-  let outer: Mask = { w, h, d: new Uint8Array(n) };
-  for (let i = 0; i < n; i++) outer.d[i] = outside[i] ? 0 : 1;
+  const d = new Uint8Array(n);
+  for (let i = 0; i < n; i++) d[i] = outside[i] ? 0 : 1;
+  return { w, h, d };
+}
+
+/** Label of the region at a normalized point, searching a few px around it. */
+function regionAt(lab: Int32Array, w: number, h: number, [u, v]: Pt, reach = 12): number {
+  const x = Math.round(u * w), y = Math.round(v * h);
+  for (let r = 0; r < reach; r++)
+    for (let dy = -r; dy <= r; dy++)
+      for (let dx = -r; dx <= r; dx++) {
+        const xx = x + dx, yy = y + dy;
+        if (xx >= 0 && yy >= 0 && xx < w && yy < h && lab[yy * w + xx] >= 0) return lab[yy * w + xx];
+      }
+  return -1;
+}
+
+export function buildDesign(flat: Gray, p: DesignParams): Design {
+  const { w, h } = flat;
+  const n = w * h;
+  const ink: Mask = { w, h, d: new Uint8Array(n) };
+  const border = Math.round(Math.max(w, h) * 0.012);
+  for (let y = border; y < h - border; y++)
+    for (let x = border; x < w - border; x++) {
+      const i = y * w + x;
+      ink.d[i] = flat.d[i] < p.threshold ? 1 : 0;
+    }
+  if (p.speck > 0) {
+    const { lab, sizes } = components(ink);
+    for (let i = 0; i < n; i++) if (lab[i] >= 0 && sizes[lab[i]] < p.speck) ink.d[i] = 0;
+  }
+  // stroke width estimate = 2 * area / perimeter
+  let area = 0, per = 0;
+  for (let y = 1; y < h - 1; y++)
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * w + x;
+      if (!ink.d[i]) continue;
+      area++;
+      if (!ink.d[i - 1] || !ink.d[i + 1] || !ink.d[i - w] || !ink.d[i + w]) per++;
+    }
+  const strokePx = area ? Math.max(1, (2 * area) / Math.max(1, per)) : 2;
+
+  // close gaps, then flood the outside from the border. If the outline still encloses
+  // nothing (the piece is just its own pen lines), close bigger gaps automatically.
+  let gap = p.gapFill;
+  const closedSmall = gap > 0 ? erode(dilate(ink, gap), gap) : ink;
+  let closed = closedSmall;
+  let outer = floodOutside(closed);
+  const maxGap = Math.max(w, h) * 0.05;
+  // the outline is closed when no sizeable part of the piece is just bare pen line
+  const enclosedEnough = (o: Mask) => {
+    const { lab, sizes } = components(o);
+    const inkIn = sizes.map(() => 0);
+    let tot = 0;
+    for (let i = 0; i < n; i++) if (lab[i] >= 0) { tot++; if (ink.d[i]) inkIn[lab[i]]++; }
+    if (tot < area * 2.2) return false;
+    let bare = 0;
+    sizes.forEach((s, L) => { if (inkIn[L] > s * 0.6) bare += inkIn[L]; });
+    return bare < area * 0.12;
+  };
+  while (area > 0 && !enclosedEnough(outer) && gap < maxGap) {
+    gap = Math.min(maxGap, Math.max(gap * 1.6, gap + 3));
+    closed = erode(dilate(ink, gap), gap);
+    outer = floodOutside(closed);
+  }
   // drop small separate pieces (< 4% of largest)
   {
     const { lab, sizes } = components(outer);
     const big = Math.max(0, ...sizes);
     for (let i = 0; i < n; i++) if (lab[i] >= 0 && sizes[lab[i]] < big * 0.04) outer.d[i] = 0;
   }
-  // smooth the silhouette edge a touch (open by 1px)
-  outer = dilate(erode(outer, 1), 1);
+  outer = smoothMask(dilate(erode(outer, 1), 1), p.smoothPx);
+  if (p.snap) outer = snapEllipses(outer, 400);
 
-  // user holes
-  const holes: Mask = { w, h, d: new Uint8Array(n) };
+  // closed areas inside the piece
+  const open: Mask = { w, h, d: new Uint8Array(n) };
+  // inner areas use only the user's gap setting, so a big automatic outline fix can't split them
+  for (let i = 0; i < n; i++) open.d[i] = outer.d[i] && !closedSmall.d[i] ? 1 : 0;
+  const { lab: regions, sizes: rsizes } = components(open);
+  let bg = -1;
+  rsizes.forEach((s, i) => (bg < 0 || s > rsizes[bg] ? (bg = i) : 0));
+  const minRegion = Math.max(30, strokePx * strokePx * 4);
+  const state: number[] = rsizes.map((s, i) => (p.autoFill && i !== bg && s >= minRegion ? 1 : 0)); // 1 raised, 0 flat, 2 hole
+  for (const pt of p.tapFlat) { const L = regionAt(regions, w, h, pt); if (L >= 0) state[L] = 0; }
+  for (const pt of p.tapRaise) { const L = regionAt(regions, w, h, pt); if (L >= 0) state[L] = 1; }
   let tapRegions = 0;
-  if (p.tapHoles.length) {
-    const open: Mask = { w, h, d: new Uint8Array(n) };
-    for (let i = 0; i < n; i++) open.d[i] = outer.d[i] && !closed.d[i] ? 1 : 0;
-    const { lab } = components(open);
-    const want = new Set<number>();
-    for (const [u, v] of p.tapHoles) {
-      const x = Math.round(u * w),
-        y = Math.round(v * h);
-      if (x < 0 || y < 0 || x >= w || y >= h) continue;
-      // nearest open pixel within a few px
-      let found = -1;
-      for (let r = 0; r < 12 && found < 0; r++)
-        for (let dy = -r; dy <= r && found < 0; dy++)
-          for (let dx = -r; dx <= r && found < 0; dx++) {
-            const xx = x + dx,
-              yy = y + dy;
-            if (xx >= 0 && yy >= 0 && xx < w && yy < h && lab[yy * w + xx] >= 0) found = lab[yy * w + xx];
-          }
-      if (found >= 0) want.add(found);
-    }
-    tapRegions = want.size;
-    for (let i = 0; i < n; i++) if (lab[i] >= 0 && want.has(lab[i])) holes.d[i] = 1;
-    // grow tapped holes up to the middle of the surrounding pen line
+  for (const pt of p.tapHoles) { const L = regionAt(regions, w, h, pt); if (L >= 0) { state[L] = 2; tapRegions++; } }
+
+  // holes: tapped areas grown to the middle of the surrounding pen line, plus round holes
+  let holes: Mask = { w, h, d: new Uint8Array(n) };
+  for (let i = 0; i < n; i++) if (regions[i] >= 0 && state[regions[i]] === 2) holes.d[i] = 1;
+  if (tapRegions) {
+    holes = smoothMask(holes, p.smoothPx);
+    if (p.snap) holes = snapEllipses(holes);
     const g = dilate(holes, strokePx * 0.5);
-    for (let i = 0; i < n; i++) if (g.d[i] && outer.d[i]) holes.d[i] = 1;
+    for (let i = 0; i < n; i++) holes.d[i] = g.d[i] && outer.d[i] ? 1 : 0;
   }
   for (const rh of p.roundHoles) {
-    const cx = rh.c[0] * w,
-      cy = rh.c[1] * h,
-      r2 = rh.rPx * rh.rPx;
+    const cx = rh.c[0] * w, cy = rh.c[1] * h, r2 = rh.rPx * rh.rPx;
     const r = Math.ceil(rh.rPx);
     for (let y = Math.max(0, Math.floor(cy - r)); y <= Math.min(h - 1, Math.ceil(cy + r)); y++)
       for (let x = Math.max(0, Math.floor(cx - r)); x <= Math.min(w - 1, Math.ceil(cx + r)); x++)
@@ -497,32 +629,60 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
   const solid: Mask = { w, h, d: new Uint8Array(n) };
   for (let i = 0; i < n; i++) solid.d[i] = outer.d[i] && !holes.d[i] ? 1 : 0;
 
-  // distances to the outside (outline only) and to any edge (incl. holes)
+  // raised shapes: each raised area takes in the pen line around it, so the drawn object stands up whole
+  let raised: Mask = { w, h, d: new Uint8Array(n) };
+  for (let i = 0; i < n; i++) if (regions[i] >= 0 && state[regions[i]] === 1) raised.d[i] = 1;
+  if (p.snap) raised = snapEllipses(raised);
+  raised = smoothMask(dilate(raised, strokePx * 1.0 + 0.5), p.smoothPx * 0.6);
+
   const outsideOuter = new Uint8Array(n);
   for (let i = 0; i < n; i++) outsideOuter[i] = outer.d[i] ? 0 : 1;
   const distOuter = edt(outsideOuter, w, h);
   const notSolid = new Uint8Array(n);
   for (let i = 0; i < n; i++) notSolid[i] = solid.d[i] ? 0 : 1;
   const distEdge = edt(notSolid, w, h);
+  // keep raised shapes off the outline rim and out of holes
+  for (let i = 0; i < n; i++) if (raised.d[i] && (!solid.d[i] || distEdge[i] <= strokePx * 0.5 + p.rimPx * 0.5)) raised.d[i] = 0;
+  const notRaised = new Uint8Array(n);
+  for (let i = 0; i < n; i++) notRaised[i] = raised.d[i] ? 0 : 1;
+  const distInRaised = edt(notRaised, w, h);
+  const outsideRaisedDist = edt(raised.d, w, h);
 
-  // inner lines: ink inside the piece, away from the outline stroke and rim
+  // inner lines: ink inside the piece, away from the outline, and not the pen line that bounds a raised shape
   let lines: Mask = { w, h, d: new Uint8Array(n) };
   for (let i = 0; i < n; i++) lines.d[i] = ink.d[i] && solid.d[i] ? 1 : 0;
+  lines = smoothMask(lines, Math.min(p.smoothPx, strokePx * 0.45));
+  // widen only the parts of the pen lines that are thinner than the thinnest line the mode allows
+  let autoBoost = 0;
+  if (p.minLinePx && p.minLinePx > 1.5) {
+    const r = p.minLinePx / 2;
+    const opened = dilate(erode(lines, r * 0.8), r * 0.8 + 0.5);
+    const thin: Mask = { w, h, d: new Uint8Array(n) };
+    let any = 0;
+    for (let i = 0; i < n; i++) if (lines.d[i] && !opened.d[i]) (thin.d[i] = 1), any++;
+    if (any) {
+      const g = dilate(thin, r * 0.75);
+      for (let i = 0; i < n; i++) if (g.d[i] && solid.d[i]) lines.d[i] = 1;
+      autoBoost = r * 0.75;
+    }
+  }
+  const boost = autoBoost + p.lineBoost;
   if (p.lineBoost > 0) lines = dilate(lines, p.lineBoost);
   else if (p.lineBoost < 0) lines = erode(lines, -p.lineBoost);
   const keep = strokePx * 1.0 + p.rimPx;
-  for (let i = 0; i < n; i++) if (lines.d[i] && distEdge[i] <= keep) lines.d[i] = 0;
-  // remove tiny line fragments left over
+  const band = strokePx * 1.2 + p.rimPx * 0.5;
+  for (let i = 0; i < n; i++) {
+    if (!lines.d[i]) continue;
+    if (distEdge[i] <= keep) lines.d[i] = 0;
+    else if (raised.d[i] ? distInRaised[i] <= band : outsideRaisedDist[i] <= band) lines.d[i] = 0;
+  }
   {
     const { lab, sizes } = components(lines);
     const minN = Math.max(6, strokePx * strokePx * 2);
     for (let i = 0; i < n; i++) if (lab[i] >= 0 && sizes[lab[i]] < minN) lines.d[i] = 0;
   }
 
-  let x0 = w,
-    y0 = h,
-    x1 = -1,
-    y1 = -1;
+  let x0 = w, y0 = h, x1 = -1, y1 = -1;
   for (let y = 0; y < h; y++)
     for (let x = 0; x < w; x++)
       if (outer.d[y * w + x]) {
@@ -532,7 +692,10 @@ export function buildDesign(flat: Gray, p: DesignParams): Design {
         if (y > y1) y1 = y;
       }
   if (x1 < 0) (x0 = 0), (y0 = 0), (x1 = w - 1), (y1 = h - 1);
-  return { w, h, ink, solid, lines, holes, outer, strokePx, bbox: { x0, y0, x1: x1 + 1, y1: y1 + 1 }, distOuter, tapRegions };
+  return {
+    w, h, ink, solid, lines, raised, holes, outer, regions, strokePx, gapUsed: gap, lineBoostUsed: boost,
+    bbox: { x0, y0, x1: x1 + 1, y1: y1 + 1 }, distOuter, tapRegions,
+  };
 }
 
 /** Fraction of mask pixels that belong to parts narrower than widthPx. */

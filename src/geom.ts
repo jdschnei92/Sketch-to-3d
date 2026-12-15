@@ -19,6 +19,7 @@ export interface ReliefParams {
   widthMM: number; // finished width (before shrinkage scale-up)
   thickMM: number; // base plate total thickness
   lineDepthMM: number; // groove depth or ridge height, per face
+  raisedMM: number; // height of filled raised shapes above the base
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -96,16 +97,37 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
     body = drafted(S, 0, zTop, draft);
   }
 
+  // raised shapes stand up from the base
+  const zRaise = zTop + Math.max(0, p.raisedMM);
+  let R: CS | null = null;
+  const raisedPoly = maskToPolygons(d.raised, mmPerPx, cx, cy, tol);
+  if (raisedPoly.length && p.raisedMM > 0.01) {
+    R = t(t(CrossSection.evenOdd(raisedPoly as Pt[][])).intersect(S));
+    if (R.isEmpty()) R = null;
+    else {
+      const add = drafted(R, zTop - 0.05, zRaise, draft);
+      body = t(body.add(add));
+      if (p.doubleSided) body = t(body.add(t(add.mirror([0, 0, 1]))));
+    }
+  }
+
   if (linesPoly.length && depth > 0.01) {
     let L = t(CrossSection.evenOdd(linesPoly as Pt[][]));
     L = t(L.intersect(t(S.offset(-0.05, 'Miter', 2))));
-    if (!L.isEmpty()) {
+    // lines on a raised shape work from its top surface; the rest from the base
+    const parts: [CS, number][] = [];
+    if (R) {
+      parts.push([t(L.intersect(R)), zRaise]);
+      parts.push([t(L.subtract(R)), zTop]);
+    } else parts.push([L, zTop]);
+    for (const [part, z] of parts) {
+      if (part.isEmpty()) continue;
       if (p.raised) {
-        const add = drafted(L, zTop - 0.05, zTop + depth, draft);
+        const add = drafted(part, z - 0.05, z + depth, draft);
         body = t(body.add(add));
         if (p.doubleSided) body = t(body.add(t(add.mirror([0, 0, 1]))));
       } else {
-        const cut = drafted(L, zTop + 0.05, zTop - depth, draft);
+        const cut = drafted(part, z + 0.05, z - depth, draft);
         body = t(body.subtract(cut));
         if (p.doubleSided) body = t(body.subtract(t(cut.mirror([0, 0, 1]))));
       }

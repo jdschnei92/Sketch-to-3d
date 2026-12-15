@@ -22,10 +22,13 @@ export class Preview {
     host.appendChild(this.renderer.domElement);
     const pm = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pm.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = 0.55;
     this.mat = new THREE.MeshStandardMaterial({ color: 0x8f959b, metalness: 0.9, roughness: 0.42 });
     const key = new THREE.DirectionalLight(0xffffff, 1.1);
-    key.position.set(-1, 1.4, 2);
-    this.scene.add(key, new THREE.AmbientLight(0xffffff, 0.15));
+    key.position.set(-1.6, 1.2, 0.9);
+    const fill = new THREE.DirectionalLight(0xbfd4ff, 0.35);
+    fill.position.set(1.5, -1, 0.6);
+    this.scene.add(key, fill, new THREE.AmbientLight(0xffffff, 0.08));
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.addEventListener('change', () => (this.needs = true));
@@ -82,7 +85,7 @@ export class Preview {
     const s = size ? Math.max(size.x, size.y, 1) : this.lastSize;
     this.lastSize = s;
     const d = s / (2 * Math.tan((this.camera.fov * Math.PI) / 360)) * 1.35;
-    this.camera.position.set(0, -d * 0.55, d * 0.85);
+    this.camera.position.set(-d * 0.15, -d * 0.75, d * 0.68);
     this.camera.up.set(0, 0, 1);
     this.controls.target.set(0, 0, 0);
     this.controls.update();

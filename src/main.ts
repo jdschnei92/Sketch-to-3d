@@ -20,6 +20,7 @@ interface Settings {
   widthMM: number;
   thickMM: number;
   depthMM: number;
+  raisedMM: number;
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -30,7 +31,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -48,11 +49,14 @@ let photo: ImageData | null = null;
 let corners: Pt[] = [];
 let flat: Gray | null = null;
 let design: Design | null = null;
-const dp: DesignParams = { threshold: 0.6, gapFill: 3, speck: 60, lineBoost: 0, rimPx: 6, tapHoles: [], roundHoles: [] };
+const dp: DesignParams = {
+  threshold: 0.6, gapFill: 5, speck: 60, lineBoost: 0, rimPx: 6, smoothPx: 4, snap: true, autoFill: true,
+  tapHoles: [], tapRaise: [], tapFlat: [], roundHoles: [],
+};
 let built: Built | null = null;
 let preview: Preview | null = null;
 let drawView: 'paper' | 'design' = 'design';
-let tool: 'look' | 'hole' | 'round' = 'look';
+let tool: 'look' | 'raise' | 'hole' | 'round' = 'look';
 let roundDiaMM = 3;
 let userBoost = 0; // px, from the Line width slider
 let autoBoostPx = 0;
@@ -118,6 +122,8 @@ async function useImage(src: Blob | HTMLCanvasElement) {
     photo = bitmapToImageData(bmp, 1800);
     corners = detectPaper(photo);
     dp.tapHoles = [];
+    dp.tapRaise = [];
+    dp.tapFlat = [];
     dp.roundHoles = [];
     processPaper(true);
     drawView = 'design';
@@ -236,10 +242,9 @@ function rebuildDesign() {
   const prevMm = design ? mmPerPx() : S.widthMM / flat.w;
   const run = (m: number) => {
     dp.rimPx = Math.max(1, (S.mode === 'cast' ? 1.0 : 0.6) / m);
-    // thicken pen lines up to the thinnest line the mode allows, plus the user's own adjustment
-    const auto = design ? Math.max(0, (S.minLineMM / m - design.strokePx) / 2 + 0.5) : 0;
-    autoBoostPx = auto;
-    design = buildDesign(flat!, { ...dp, lineBoost: auto + userBoost });
+    // inner lines are widened to the thinnest line the mode allows, plus the user's own adjustment
+    design = buildDesign(flat!, { ...dp, lineBoost: userBoost, minLinePx: S.minLineMM / m });
+    autoBoostPx = design.lineBoostUsed - userBoost;
   };
   void prevMm;
   if (!design || design.w !== flat.w || design.h !== flat.h) design = buildDesign(flat, { ...dp, lineBoost: userBoost });
@@ -248,6 +253,7 @@ function rebuildDesign() {
   if (Math.abs(mmPerPx() - m0) > m0 * 0.03) run(mmPerPx()); // again if the outline (and so the scale) changed
   updateDrawLabels();
   syncReliefInputs();
+  (window as any).__dbg = { design, thinFraction, autoBoostPx, userBoost, mm: mmPerPx() };
   drawStage();
   solidDirty = true;
 }
@@ -318,9 +324,12 @@ function drawDesign() {
       if (design.holes.d[i]) {
         if (((x + y) >> 2) & 1) (r = 229), (g = 83), (b = 45);
       } else if (design.lines.d[i]) (r = 58), (g = 65), (b = 72);
-      else if (design.solid.d[i]) {
-        const t = 0.85 + 0.15 * sh[i];
-        (r = 185 * t), (g = 190 * t), (b = 195 * t);
+      else if (design.raised.d[i]) {
+        const t = 0.9 + 0.1 * sh[i];
+        (r = 228 * t), (g = 231 * t), (b = 234 * t);
+      } else if (design.solid.d[i]) {
+        const t = 0.88 + 0.12 * sh[i];
+        (r = 158 * t), (g = 164 * t), (b = 170 * t);
       } else if (design.ink.d[i]) (r = 90), (g = 98), (b = 105);
       D[j] = r; D[j + 1] = g; D[j + 2] = b; D[j + 3] = 255;
     }
@@ -328,6 +337,7 @@ function drawDesign() {
   const area = design.solid.d.reduce((a, v) => a + v, 0);
   let hint = '';
   if (area < w * h * 0.01) hint = 'No closed outline found. Try “Close outline gaps” or “Ink darkness”.';
+  else if (tool === 'raise') hint = 'Tap a closed area to raise it as a solid shape, or tap a raised one to flatten it.';
   else if (tool === 'hole') hint = 'Tap a closed area to cut it through. Tap a hole again to fill it.';
   else if (tool === 'round') hint = 'Tap where a round hole should go. Tap it again to remove it.';
   else hint = `${fmtU(S.widthMM)} wide · lines ${design.lines.d.some((v) => v) ? 'found' : 'none found'}`;
@@ -338,8 +348,9 @@ function updateDrawLabels() {
   const m = mmPerPx();
   $('thrOut').textContent = `${Math.round(dp.threshold * 100)}%`;
   $('gapOut').textContent = dp.gapFill ? fmtU(dp.gapFill * 2 * m) : 'off';
-  const lw = design ? (design.strokePx + 2 * (autoBoostPx + userBoost)) * m : 0;
-  $('boostOut').textContent = design ? `about ${fmtU(Math.max(0, lw))}` : '';
+  $('boostOut').textContent =
+    userBoost === 0 ? `at least ${fmtU(S.minLineMM)}` : `${userBoost > 0 ? '+' : '−'}${fmtU(Math.abs(userBoost) * 2 * m)}`;
+  $('smoothOut').textContent = dp.smoothPx ? fmtU(dp.smoothPx * m) : 'off';
   $('speckOut').textContent = dp.speck ? `${dp.speck} px` : 'off';
   $('rdiaOut').textContent = fmtU(roundDiaMM);
 }
@@ -407,6 +418,19 @@ cv.addEventListener('pointerdown', (e) => {
   const px = Math.floor(x), py = Math.floor(y);
   if (px < 0 || py < 0 || px >= design.w || py >= design.h) return;
   const i = py * design.w + px;
+  if (tool === 'raise') {
+    if (!design.outer.d[i]) return toast('That spot is outside the piece.');
+    const near = (p: Pt) => Math.hypot((p[0] - u) * design!.w, (p[1] - v) * design!.h) < 3;
+    if (design.raised.d[i]) {
+      dp.tapRaise = dp.tapRaise.filter((p) => !near(p));
+      dp.tapFlat.push([u, v]);
+    } else {
+      dp.tapFlat = dp.tapFlat.filter((p) => !near(p));
+      dp.tapRaise.push([u, v]);
+    }
+    rebuildDesign();
+    return;
+  }
   if (design.holes.d[i]) {
     const { lab } = components(design.holes);
     const L = lab[i];
@@ -457,11 +481,20 @@ bindRange('thr', (v) => (dp.threshold = v));
 bindRange('gap', (v) => (dp.gapFill = v));
 bindRange('boost', (v) => (userBoost = v));
 bindRange('speck', (v) => (dp.speck = v));
+bindRange('smooth', (v) => (dp.smoothPx = v));
+for (const id of ['snap', 'autoFill'] as const)
+  $(id).addEventListener('change', (e) => {
+    dp[id] = (e.target as HTMLInputElement).checked;
+    rebuildDesign();
+  });
 $('btnClearHoles').addEventListener('click', () => {
+  dp.tapRaise = [];
+  dp.tapFlat = [];
   dp.tapHoles = [];
   dp.roundHoles = [];
   rebuildDesign();
 });
+
 $('btnToRelief').addEventListener('click', () => go('relief'));
 window.addEventListener('resize', debounce(drawStage, 150));
 
@@ -472,7 +505,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -522,6 +555,7 @@ function syncReliefInputs() {
   setNum('height', S.widthMM * aspect());
   setNum('thick', S.thickMM);
   setNum('depth', S.depthMM);
+  setNum('raisedH', S.raisedMM);
   setNum('minMetal', S.minMetalMM);
   setNum('minLine', S.minLineMM);
   ($('draft') as HTMLInputElement).value = String(S.draftDeg);
@@ -566,6 +600,7 @@ onNum('width', (mm) => (S.widthMM = Math.max(2, mm)));
 onNum('height', (mm) => (S.widthMM = Math.max(2, mm / aspect())));
 onNum('thick', (mm) => (S.thickMM = Math.max(0.3, mm)));
 onNum('depth', (mm) => (S.depthMM = mm));
+onNum('raisedH', (mm) => (S.raisedMM = mm));
 onNum('minMetal', (mm) => (S.minMetalMM = Math.max(0.1, mm)));
 onNum('minLine', (mm) => (S.minLineMM = Math.max(0.05, mm)));
 onNum('draft', (v) => (S.draftDeg = Math.min(10, v)), false);
