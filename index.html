@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Sketch to Cast</title>
+<meta name="claude:search" content="A phone-friendly tool that turns a photo of a hand drawing into a 3D-printable relief for pewter casting or plain 3D printing. Take a photo, straighten the paper, set line depth, size and double-sided options, preview the piece in 3D and export STL, OBJ or 3MF. Similar to an image-to-relief or lithophane maker.">
+<meta name="theme-color" content="#1d2a33">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600;800&display=swap" rel="stylesheet">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="mark" aria-hidden="true"></span>Sketch to Cast</div>
+  <button id="btnSettings" class="icon" aria-label="Settings" title="Settings">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path fill="currentColor" d="M19.4 13a7.5 7.5 0 0 0 0-2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-1.7-1L15 3.5h-4L10.7 6a7 7 0 0 0-1.7 1l-2.4-1-2 3.4L6.6 11a7.5 7.5 0 0 0 0 2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 1.7 1l.3 2.5h4l.3-2.5a7 7 0 0 0 1.7-1l2.4 1 2-3.4zM13 15.5a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7z" transform="translate(-1 0)"/></svg>
+  </button>
+</header>
+<nav class="steps" id="steps">
+  <button data-step="photo" class="on">1 Photo</button>
+  <button data-step="drawing">2 Drawing</button>
+  <button data-step="relief">3 Relief &amp; export</button>
+</nav>
+
+<main>
+  <!-- STEP 1 -->
+  <section id="s-photo" class="screen on">
+    <div class="hero">
+      <h1>Turn a drawing into a casting master</h1>
+      <p>Draw with a dark pen on white paper, close the outline, then take a photo from straight above in even light.</p>
+      <div class="bigbtns">
+        <label class="btn primary big"><input id="inCamera" type="file" accept="image/*" capture="environment" hidden>Take a photo</label>
+        <label class="btn big"><input id="inGallery" type="file" accept="image/*" hidden>Choose from gallery</label>
+        <button id="btnSample" class="btn ghost">Try a sample drawing</button>
+      </div>
+    </div>
+    <ul class="tips">
+      <li><b>Outline</b> becomes the shape of the piece. Small gaps get closed for you.</li>
+      <li><b>Inner lines</b> are cut in as grooves (or raised, if you prefer).</li>
+      <li><b>Holes</b>: tap any closed area later to cut it right through, for a bail hole or cut-out.</li>
+    </ul>
+  </section>
+
+  <!-- STEP 2 -->
+  <section id="s-drawing" class="screen">
+    <div class="seg" id="drawView">
+      <button data-v="paper">Paper corners</button>
+      <button data-v="design" class="on">Design</button>
+    </div>
+    <div class="stage" id="stage2">
+      <canvas id="cv2"></canvas>
+      <div class="hint" id="hint2"></div>
+    </div>
+    <div class="panel" id="paperPanel" hidden>
+      <p class="note">Drag the four corners onto the paper's corners. The drawing is straightened to fit.</p>
+      <div class="row">
+        <button class="btn" id="btnAuto">Find paper</button>
+        <button class="btn" id="btnWhole">Use whole photo</button>
+        <button class="btn primary" id="btnCornersDone">Done</button>
+      </div>
+    </div>
+    <div class="panel" id="designPanel">
+      <div class="tools seg" id="tool2">
+        <button data-t="look" class="on">Look</button>
+        <button data-t="hole">Tap to cut hole</button>
+        <button data-t="round">Round hole</button>
+      </div>
+      <div class="ctl" id="roundCtl" hidden>
+        <label for="rdia">Round hole size <output id="rdiaOut"></output></label>
+        <input id="rdia" type="range" min="1" max="12" step="0.5" value="3">
+      </div>
+      <div class="ctl">
+        <label for="thr">Ink darkness <output id="thrOut"></output></label>
+        <input id="thr" type="range" min="0.2" max="0.95" step="0.01">
+        <small>Slide right if lines are missing, left if paper smudges show up.</small>
+      </div>
+      <div class="ctl">
+        <label for="gap">Close outline gaps <output id="gapOut"></output></label>
+        <input id="gap" type="range" min="0" max="12" step="1" value="3">
+      </div>
+      <div class="ctl">
+        <label for="boost">Line width <output id="boostOut"></output></label>
+        <input id="boost" type="range" min="-3" max="6" step="0.5" value="0">
+        <small>Thin pen lines are widened automatically to the thinnest line that casts well.</small>
+      </div>
+      <div class="ctl">
+        <label for="speck">Remove specks <output id="speckOut"></output></label>
+        <input id="speck" type="range" min="0" max="400" step="10" value="60">
+      </div>
+      <div class="row">
+        <button class="btn" id="btnClearHoles">Clear holes</button>
+        <button class="btn primary" id="btnToRelief">Next: relief</button>
+      </div>
+      <div class="legend"><span class="sw solid"></span>Piece <span class="sw line"></span>Lines <span class="sw hole"></span>Hole</div>
+    </div>
+  </section>
+
+  <!-- STEP 3 -->
+  <section id="s-relief" class="screen">
+    <div class="viewer" id="viewer">
+      <div class="busy" id="busy" hidden>Building…</div>
+      <div class="views">
+        <button data-view="front">Front</button>
+        <button data-view="back">Back</button>
+        <button data-view="side">Edge</button>
+      </div>
+    </div>
+    <div class="facts" id="facts"></div>
+    <ul class="warn" id="warnings"></ul>
+    <div class="panel">
+      <div class="seg" id="mode">
+        <button data-m="cast" class="on">Casting</button>
+        <button data-m="print">Print</button>
+      </div>
+      <p class="note" id="modeNote"></p>
+      <div class="grid2">
+        <div class="ctl">
+          <label for="width">Width <span class="u"></span></label>
+          <input id="width" type="number" inputmode="decimal" step="any" min="1">
+        </div>
+        <div class="ctl">
+          <label for="height">Height <span class="u"></span></label>
+          <input id="height" type="number" inputmode="decimal" step="any" min="1">
+        </div>
+        <div class="ctl">
+          <label for="thick">Base thickness <span class="u"></span></label>
+          <input id="thick" type="number" inputmode="decimal" step="any" min="0.1">
+        </div>
+        <div class="ctl">
+          <label for="depth" id="depthLbl">Line depth <span class="u"></span></label>
+          <input id="depth" type="number" inputmode="decimal" step="any" min="0">
+        </div>
+      </div>
+      <div class="seg" id="lineKind">
+        <button data-k="cut" class="on">Lines cut in</button>
+        <button data-k="raised">Lines raised</button>
+      </div>
+      <label class="toggle"><input type="checkbox" id="double" checked> <span>Double-sided (mirror the design onto the back)</span></label>
+      <details class="more">
+        <summary>Casting details</summary>
+        <div class="grid2">
+          <div class="ctl">
+            <label for="draft">Draft angle (°)</label>
+            <input id="draft" type="number" inputmode="decimal" step="0.5" min="0" max="10">
+          </div>
+          <div class="ctl">
+            <label for="shrink">Shrinkage scale-up (%)</label>
+            <input id="shrink" type="number" inputmode="decimal" step="0.1" min="0" max="15">
+          </div>
+          <div class="ctl">
+            <label for="minMetal">Thinnest metal <span class="u"></span></label>
+            <input id="minMetal" type="number" inputmode="decimal" step="any" min="0.1">
+          </div>
+          <div class="ctl">
+            <label for="minLine">Thinnest line <span class="u"></span></label>
+            <input id="minLine" type="number" inputmode="decimal" step="any" min="0.1">
+          </div>
+        </div>
+        <p class="note">Draft tilts every wall slightly so the print lets go of the mould. Shrinkage scales the whole piece up so the cooled pewter ends at your size.</p>
+      </details>
+    </div>
+    <div class="panel export">
+      <h2>Export</h2>
+      <div class="grid2">
+        <div class="ctl">
+          <label for="fmt">File type</label>
+          <select id="fmt"><option value="stl">STL</option><option value="obj">OBJ</option><option value="3mf">3MF</option></select>
+        </div>
+        <div class="ctl" id="pieceCtl">
+          <label for="piece">Piece</label>
+          <select id="piece"><option value="whole">Whole piece</option><option value="halves">Two flat halves</option></select>
+        </div>
+      </div>
+      <div class="ctl">
+        <label for="fname">File name</label>
+        <input id="fname" type="text" value="my-drawing" autocomplete="off">
+      </div>
+      <div class="row">
+        <button class="btn primary big" id="btnSave">Save file</button>
+        <button class="btn big" id="btnShare" hidden>Share…</button>
+      </div>
+      <p class="note" id="saveNote"></p>
+      <details class="more">
+        <summary>Casting tips</summary>
+        <ul class="tipsList">
+          <li>A plastic print is the master for the mould, not the final piece. Use room-temperature RTV silicone, casting sand or Delft clay. Heat-cured rubber will soften it.</li>
+          <li>Flat-backed pieces need a one-part mould: lay the flat back on the mould board.</li>
+          <li>Double-sided pieces need a two-part mould split around the edge. Mould one side, add registration keys, then mould the other. Put the pour hole and air vents on the split line.</li>
+          <li>Two flat halves print without supports on the A1 Mini. Glue them back to back before moulding, or press each half into sand on its own.</li>
+          <li>Print layer lines show up in the mould. A resin print or light sanding gives a smoother casting.</li>
+        </ul>
+      </details>
+    </div>
+  </section>
+</main>
+
+<dialog id="settings">
+  <form method="dialog" class="sheet">
+    <h2>Settings</h2>
+    <div class="ctl">
+      <span class="lbl">Units</span>
+      <div class="seg" id="units"><button type="button" data-u="mm">Millimetres</button><button type="button" data-u="in">Inches</button></div>
+    </div>
+    <span class="lbl">Printer build size (mm)</span>
+    <div class="grid3">
+      <div class="ctl"><label for="bedX">X</label><input id="bedX" type="number" inputmode="decimal" min="10"></div>
+      <div class="ctl"><label for="bedY">Y</label><input id="bedY" type="number" inputmode="decimal" min="10"></div>
+      <div class="ctl"><label for="bedZ">Z</label><input id="bedZ" type="number" inputmode="decimal" min="10"></div>
+    </div>
+    <p class="note">Default is a Bambu Lab A1 Mini (180 × 180 × 180 mm).</p>
+    <div class="row">
+      <button type="button" class="btn" id="btnResetDefaults">Reset all settings</button>
+      <button class="btn primary" value="ok">Done</button>
+    </div>
+    <p class="note small" id="ver"></p>
+  </form>
+</dialog>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script type="module" src="/src/main.ts"></script>
+</body>
+</html>

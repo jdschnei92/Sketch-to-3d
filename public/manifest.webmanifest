@@ -1,0 +1,15 @@
+{
+  "name": "Sketch to Cast",
+  "short_name": "Sketch to Cast",
+  "description": "Turn a photo of a drawing into a 3D-printable relief for casting.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#1d2a33",
+  "theme_color": "#1d2a33",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}

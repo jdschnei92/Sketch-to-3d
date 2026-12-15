@@ -1,0 +1,723 @@
+import './style.css';
+import {
+  autoThreshold, bitmapToImageData, buildDesign, components, Design, DesignParams, detectPaper, flatten,
+  Gray, holeMargin, loadBitmap, Pt, thinFraction, warp,
+} from './image';
+import { buildSolid, Built, freeSolid, initGeom, meshOf, ReliefParams, splitHalves } from './geom';
+import { to3MF, toOBJ, toSTL } from './export';
+import { Preview } from './preview';
+import { sampleCanvas } from './sample';
+
+declare const __APP_VERSION__: string;
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const IN = 25.4;
+
+// ---------------- persisted settings ----------------
+interface Settings {
+  units: 'mm' | 'in';
+  bed: [number, number, number];
+  mode: 'cast' | 'print';
+  widthMM: number;
+  thickMM: number;
+  depthMM: number;
+  raised: boolean;
+  doubleSided: boolean;
+  draftDeg: number;
+  shrinkPct: number;
+  minMetalMM: number;
+  minLineMM: number;
+  fmt: 'stl' | 'obj' | '3mf';
+  piece: 'whole' | 'halves';
+}
+const DEFAULTS: Settings = {
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raised: false,
+  doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
+};
+const KEY = 'sketch-to-cast:v1';
+let S: Settings = { ...DEFAULTS };
+try {
+  const raw = localStorage.getItem(KEY);
+  if (raw) S = { ...DEFAULTS, ...JSON.parse(raw) };
+} catch { /* storage unavailable */ }
+const save = () => {
+  try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { /* ignore */ }
+};
+
+// ---------------- working state ----------------
+let photo: ImageData | null = null;
+let corners: Pt[] = [];
+let flat: Gray | null = null;
+let design: Design | null = null;
+const dp: DesignParams = { threshold: 0.6, gapFill: 3, speck: 60, lineBoost: 0, rimPx: 6, tapHoles: [], roundHoles: [] };
+let built: Built | null = null;
+let preview: Preview | null = null;
+let drawView: 'paper' | 'design' = 'design';
+let tool: 'look' | 'hole' | 'round' = 'look';
+let roundDiaMM = 3;
+let userBoost = 0; // px, from the Line width slider
+let autoBoostPx = 0;
+
+// ---------------- helpers ----------------
+const toast = (msg: string, ms = 2600) => {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.add('on');
+  clearTimeout((toast as any)._t);
+  (toast as any)._t = setTimeout(() => t.classList.remove('on'), ms);
+};
+const uName = () => (S.units === 'mm' ? 'mm' : 'in');
+const toU = (mm: number) => (S.units === 'mm' ? mm : mm / IN);
+const fromU = (v: number) => (S.units === 'mm' ? v : v * IN);
+const fmtU = (mm: number, dec?: number) => {
+  const v = toU(mm);
+  const d = dec ?? (S.units === 'mm' ? (v < 10 ? 2 : 1) : 3);
+  return `${(+v.toFixed(d)).toString()} ${uName()}`;
+};
+const numVal = (id: string) => parseFloat(($(id) as HTMLInputElement).value);
+const setNum = (id: string, mm: number) => {
+  const v = toU(mm);
+  ($(id) as HTMLInputElement).value = (+v.toFixed(S.units === 'mm' ? 2 : 3)).toString();
+};
+function debounce<T extends (...a: any[]) => void>(fn: T, ms: number) {
+  let h: any;
+  return (...a: Parameters<T>) => {
+    clearTimeout(h);
+    h = setTimeout(() => fn(...a), ms);
+  };
+}
+const segSet = (id: string, attr: string, val: string) => {
+  for (const b of $(id).querySelectorAll<HTMLButtonElement>('button')) b.classList.toggle('on', b.dataset[attr] === val);
+};
+
+// ---------------- steps ----------------
+function go(step: 'photo' | 'drawing' | 'relief') {
+  if (step !== 'photo' && !flat) {
+    toast('Take or choose a photo first.');
+    return;
+  }
+  for (const s of document.querySelectorAll('.screen')) s.classList.toggle('on', s.id === 's-' + step);
+  segSet('steps', 'step', step);
+  window.scrollTo({ top: 0 });
+  if (step === 'drawing') requestAnimationFrame(drawStage);
+  if (step === 'relief') {
+    if (!preview) preview = new Preview($('viewer'));
+    requestAnimationFrame(() => preview!.resize());
+    rebuildSolid();
+  }
+}
+$('steps').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (b?.dataset.step) go(b.dataset.step as any);
+});
+
+// ---------------- step 1: photo ----------------
+async function useImage(src: Blob | HTMLCanvasElement) {
+  try {
+    toast('Reading photo…', 1500);
+    const bmp = src instanceof Blob ? await loadBitmap(src) : src;
+    photo = bitmapToImageData(bmp, 1800);
+    corners = detectPaper(photo);
+    dp.tapHoles = [];
+    dp.roundHoles = [];
+    processPaper(true);
+    drawView = 'design';
+    segSet('drawView', 'v', 'design');
+    go('drawing');
+    syncDrawView();
+  } catch (err) {
+    console.error(err);
+    toast('Could not read that image. Try another photo.');
+  }
+}
+for (const id of ['inCamera', 'inGallery']) {
+  $(id).addEventListener('change', (e) => {
+    const f = (e.target as HTMLInputElement).files?.[0];
+    if (f) useImage(f);
+    (e.target as HTMLInputElement).value = '';
+  });
+}
+$('btnSample').addEventListener('click', () => useImage(sampleCanvas()));
+
+function processPaper(resetThreshold: boolean) {
+  if (!photo) return;
+  flat = flatten(warp(photo, corners));
+  if (resetThreshold) {
+    dp.threshold = autoThreshold(flat);
+    ($('thr') as HTMLInputElement).value = String(dp.threshold);
+  }
+  rebuildDesign();
+}
+
+// ---------------- step 2: drawing ----------------
+const cv = $('cv2') as HTMLCanvasElement;
+const ctx = cv.getContext('2d')!;
+let paperScale = 1;
+
+function fitCanvas(w: number, h: number) {
+  cv.width = w;
+  cv.height = h;
+  const maxW = $('stage2').clientWidth || 340;
+  const maxH = window.innerHeight * 0.62;
+  const s = Math.min(maxW / w, maxH / h);
+  cv.style.width = `${Math.floor(w * s)}px`;
+  cv.style.height = `${Math.floor(h * s)}px`;
+}
+
+function mmPerPx(): number {
+  if (!design) return 0.1;
+  return S.widthMM / Math.max(1, design.bbox.x1 - design.bbox.x0);
+}
+
+function rebuildDesign() {
+  if (!flat) return;
+  // rim of solid metal kept inside the outline, in px
+  const prevMm = design ? mmPerPx() : S.widthMM / flat.w;
+  const run = (m: number) => {
+    dp.rimPx = Math.max(1, (S.mode === 'cast' ? 1.0 : 0.6) / m);
+    // thicken pen lines up to the thinnest line the mode allows, plus the user's own adjustment
+    const auto = design ? Math.max(0, (S.minLineMM / m - design.strokePx) / 2 + 0.5) : 0;
+    autoBoostPx = auto;
+    design = buildDesign(flat!, { ...dp, lineBoost: auto + userBoost });
+  };
+  design = buildDesign(flat, { ...dp, lineBoost: userBoost });
+  run(prevMm);
+  run(mmPerPx()); // again once the true scale is known
+  updateDrawLabels();
+  syncReliefInputs();
+  drawStage();
+  solidDirty = true;
+}
+const rebuildDesignSoon = debounce(rebuildDesign, 120);
+
+function drawStage() {
+  if (!$('s-drawing').classList.contains('on')) return;
+  if (drawView === 'paper') drawPaper();
+  else drawDesign();
+}
+
+function drawPaper() {
+  if (!photo) return;
+  const s = Math.min(1, 1000 / Math.max(photo.width, photo.height));
+  paperScale = s;
+  const w = Math.round(photo.width * s),
+    h = Math.round(photo.height * s);
+  fitCanvas(w, h);
+  const tmp = document.createElement('canvas');
+  tmp.width = photo.width;
+  tmp.height = photo.height;
+  tmp.getContext('2d')!.putImageData(photo, 0, 0);
+  ctx.drawImage(tmp, 0, 0, w, h);
+  ctx.fillStyle = '#0007';
+  ctx.beginPath();
+  ctx.rect(0, 0, w, h);
+  const q = corners.map(([x, y]) => [x * s, y * s]);
+  ctx.moveTo(q[0][0], q[0][1]);
+  for (const p of [q[3], q[2], q[1]]) ctx.lineTo(p[0], p[1]);
+  ctx.closePath();
+  ctx.fill('evenodd');
+  ctx.strokeStyle = '#e5532d';
+  ctx.lineWidth = Math.max(2, w / 300);
+  ctx.beginPath();
+  q.forEach((p, i) => (i ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1])));
+  ctx.closePath();
+  ctx.stroke();
+  const r = cssToCanvas(18);
+  for (const p of q) {
+    ctx.beginPath();
+    ctx.arc(p[0], p[1], r, 0, Math.PI * 2);
+    ctx.fillStyle = '#e5532dcc';
+    ctx.fill();
+    ctx.lineWidth = Math.max(2, r / 6);
+    ctx.strokeStyle = '#fff';
+    ctx.stroke();
+  }
+  $('hint2').textContent = 'Drag the corners onto the paper';
+}
+
+function cssToCanvas(px: number) {
+  const rw = cv.getBoundingClientRect().width || cv.width;
+  return (px * cv.width) / rw;
+}
+
+function drawDesign() {
+  if (!design) return;
+  const { w, h } = design;
+  fitCanvas(w, h);
+  const img = ctx.createImageData(w, h);
+  const D = img.data;
+  const sh = flat!.d;
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x,
+        j = i * 4;
+      let r = 42, g = 50, b = 56;
+      if (design.holes.d[i]) {
+        if (((x + y) >> 2) & 1) (r = 229), (g = 83), (b = 45);
+      } else if (design.lines.d[i]) (r = 58), (g = 65), (b = 72);
+      else if (design.solid.d[i]) {
+        const t = 0.85 + 0.15 * sh[i];
+        (r = 185 * t), (g = 190 * t), (b = 195 * t);
+      } else if (design.ink.d[i]) (r = 90), (g = 98), (b = 105);
+      D[j] = r; D[j + 1] = g; D[j + 2] = b; D[j + 3] = 255;
+    }
+  ctx.putImageData(img, 0, 0);
+  const area = design.solid.d.reduce((a, v) => a + v, 0);
+  let hint = '';
+  if (area < w * h * 0.01) hint = 'No closed outline found. Try “Close outline gaps” or “Ink darkness”.';
+  else if (tool === 'hole') hint = 'Tap a closed area to cut it through. Tap a hole again to fill it.';
+  else if (tool === 'round') hint = 'Tap where a round hole should go. Tap it again to remove it.';
+  else hint = `${fmtU(S.widthMM)} wide · lines ${design.lines.d.some((v) => v) ? 'found' : 'none found'}`;
+  $('hint2').textContent = hint;
+}
+
+function updateDrawLabels() {
+  const m = mmPerPx();
+  $('thrOut').textContent = `${Math.round(dp.threshold * 100)}%`;
+  $('gapOut').textContent = dp.gapFill ? fmtU(dp.gapFill * 2 * m) : 'off';
+  const lw = design ? (design.strokePx + 2 * (autoBoostPx + userBoost)) * m : 0;
+  $('boostOut').textContent = design ? `about ${fmtU(Math.max(0, lw))}` : '';
+  $('speckOut').textContent = dp.speck ? `${dp.speck} px` : 'off';
+  $('rdiaOut').textContent = fmtU(roundDiaMM);
+}
+
+function syncDrawView() {
+  segSet('drawView', 'v', drawView);
+  $('paperPanel').hidden = drawView !== 'paper';
+  $('designPanel').hidden = drawView !== 'design';
+  drawStage();
+}
+$('drawView').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.v) return;
+  if (drawView === 'paper' && b.dataset.v === 'design') processPaper(false);
+  drawView = b.dataset.v as any;
+  syncDrawView();
+});
+$('btnAuto').addEventListener('click', () => {
+  if (!photo) return;
+  corners = detectPaper(photo);
+  drawStage();
+});
+$('btnWhole').addEventListener('click', () => {
+  if (!photo) return;
+  corners = [[0, 0], [photo.width, 0], [photo.width, photo.height], [0, photo.height]];
+  drawStage();
+});
+$('btnCornersDone').addEventListener('click', () => {
+  processPaper(false);
+  drawView = 'design';
+  syncDrawView();
+});
+$('tool2').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.t) return;
+  tool = b.dataset.t as any;
+  segSet('tool2', 't', tool);
+  $('roundCtl').hidden = tool !== 'round';
+  drawStage();
+});
+
+// pointer handling on the stage canvas
+let dragIdx = -1;
+function canvasPt(e: PointerEvent): [number, number] {
+  const r = cv.getBoundingClientRect();
+  return [((e.clientX - r.left) / r.width) * cv.width, ((e.clientY - r.top) / r.height) * cv.height];
+}
+cv.addEventListener('pointerdown', (e) => {
+  const [x, y] = canvasPt(e);
+  if (drawView === 'paper') {
+    const rr = cssToCanvas(34);
+    let best = -1, bd = Infinity;
+    corners.forEach(([cx, cy], i) => {
+      const d = Math.hypot(cx * paperScale - x, cy * paperScale - y);
+      if (d < bd) (bd = d), (best = i);
+    });
+    if (bd < rr) {
+      dragIdx = best;
+      cv.setPointerCapture(e.pointerId);
+    }
+    return;
+  }
+  if (!design || tool === 'look') return;
+  const u = x / design.w, v = y / design.h;
+  const px = Math.floor(x), py = Math.floor(y);
+  if (px < 0 || py < 0 || px >= design.w || py >= design.h) return;
+  const i = py * design.w + px;
+  if (design.holes.d[i]) {
+    const { lab } = components(design.holes);
+    const L = lab[i];
+    const inL = (p: Pt) => {
+      const xx = Math.min(design!.w - 1, Math.max(0, Math.round(p[0] * design!.w)));
+      const yy = Math.min(design!.h - 1, Math.max(0, Math.round(p[1] * design!.h)));
+      return lab[yy * design!.w + xx] === L;
+    };
+    dp.tapHoles = dp.tapHoles.filter((p) => !inL(p));
+    dp.roundHoles = dp.roundHoles.filter((r) => !inL(r.c));
+    toast('Hole removed');
+  } else if (!design.outer.d[i]) {
+    toast('That spot is outside the piece.');
+    return;
+  } else if (tool === 'hole') {
+    dp.tapHoles.push([u, v]);
+  } else {
+    dp.roundHoles.push({ c: [u, v], rPx: roundDiaMM / 2 / mmPerPx() });
+  }
+  rebuildDesign();
+  if (tool === 'hole' && design && dp.tapHoles.length && design.tapRegions < dp.tapHoles.length) {
+    dp.tapHoles.pop();
+    rebuildDesign();
+    toast('Tap inside an area enclosed by lines. Use Round hole for open areas.');
+  }
+});
+cv.addEventListener('pointermove', (e) => {
+  if (dragIdx < 0 || !photo) return;
+  const [x, y] = canvasPt(e);
+  corners[dragIdx] = [
+    Math.max(0, Math.min(photo.width, x / paperScale)),
+    Math.max(0, Math.min(photo.height, y / paperScale)),
+  ];
+  drawPaper();
+});
+const endDrag = () => (dragIdx = -1);
+cv.addEventListener('pointerup', endDrag);
+cv.addEventListener('pointercancel', endDrag);
+
+const bindRange = (id: string, apply: (v: number) => void) => {
+  $(id).addEventListener('input', (e) => {
+    apply(parseFloat((e.target as HTMLInputElement).value));
+    updateDrawLabels();
+    rebuildDesignSoon();
+  });
+};
+bindRange('thr', (v) => (dp.threshold = v));
+bindRange('gap', (v) => (dp.gapFill = v));
+bindRange('boost', (v) => (userBoost = v));
+bindRange('speck', (v) => (dp.speck = v));
+$('btnClearHoles').addEventListener('click', () => {
+  dp.tapHoles = [];
+  dp.roundHoles = [];
+  rebuildDesign();
+});
+$('btnToRelief').addEventListener('click', () => go('relief'));
+window.addEventListener('resize', debounce(drawStage, 150));
+
+// ---------------- step 3: relief ----------------
+let solidDirty = true;
+let building = false;
+let queued = false;
+
+function reliefParams(): ReliefParams {
+  return {
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raised: S.raised,
+    doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
+    minMetalMM: S.minMetalMM,
+  };
+}
+
+async function rebuildSolid() {
+  if (!design) return;
+  if (building) {
+    queued = true;
+    return;
+  }
+  building = true;
+  $('busy').hidden = false;
+  try {
+    await initGeom();
+    await new Promise((r) => setTimeout(r, 16));
+    const next = buildSolid(design, reliefParams());
+    freeSolid(built?.solid);
+    built = next;
+    preview?.setMesh(meshOf(built.solid));
+    solidDirty = false;
+    renderFacts();
+  } catch (err) {
+    console.error(err);
+    toast('Could not build that shape. Try different settings.');
+  } finally {
+    building = false;
+    $('busy').hidden = true;
+    if (queued) {
+      queued = false;
+      rebuildSolid();
+    }
+  }
+}
+const rebuildSolidSoon = debounce(() => {
+  if ($('s-relief').classList.contains('on')) rebuildSolid();
+}, 300);
+
+function aspect() {
+  if (!design) return 1;
+  return (design.bbox.y1 - design.bbox.y0) / Math.max(1, design.bbox.x1 - design.bbox.x0);
+}
+
+function syncReliefInputs() {
+  for (const el of document.querySelectorAll('.u')) el.textContent = `(${uName()})`;
+  setNum('width', S.widthMM);
+  setNum('height', S.widthMM * aspect());
+  setNum('thick', S.thickMM);
+  setNum('depth', S.depthMM);
+  setNum('minMetal', S.minMetalMM);
+  setNum('minLine', S.minLineMM);
+  ($('draft') as HTMLInputElement).value = String(S.draftDeg);
+  ($('shrink') as HTMLInputElement).value = String(S.shrinkPct);
+  ($('double') as HTMLInputElement).checked = S.doubleSided;
+  ($('fmt') as HTMLSelectElement).value = S.fmt;
+  ($('piece') as HTMLSelectElement).value = S.piece;
+  $('pieceCtl').style.visibility = S.doubleSided ? 'visible' : 'hidden';
+  segSet('mode', 'm', S.mode);
+  segSet('lineKind', 'k', S.raised ? 'raised' : 'cut');
+  segSet('units', 'u', S.units);
+  $('depthLbl').firstChild!.textContent = S.raised ? 'Line height ' : 'Line depth ';
+  ($('draft') as HTMLInputElement).disabled = S.mode !== 'cast';
+  ($('shrink') as HTMLInputElement).disabled = S.mode !== 'cast';
+  $('modeNote').textContent =
+    S.mode === 'cast'
+      ? 'Casting mode: walls get draft so the master releases from the mould, and thin metal is flagged.'
+      : 'Print mode: straight walls and finer detail for printing finished pieces directly.';
+  (document.querySelector('details.more summary') as HTMLElement).textContent = S.mode === 'cast' ? 'Casting details' : 'Detail limits';
+  ($('bedX') as HTMLInputElement).value = String(S.bed[0]);
+  ($('bedY') as HTMLInputElement).value = String(S.bed[1]);
+  ($('bedZ') as HTMLInputElement).value = String(S.bed[2]);
+}
+
+function changed(rebuildDesignToo = false) {
+  save();
+  syncReliefInputs();
+  if (rebuildDesignToo) rebuildDesign();
+  solidDirty = true;
+  rebuildSolidSoon();
+}
+
+const onNum = (id: string, apply: (mm: number) => void, isLen = true) => {
+  $(id).addEventListener('change', () => {
+    const v = numVal(id);
+    if (!isFinite(v) || v < 0) return syncReliefInputs();
+    apply(isLen ? fromU(v) : v);
+    changed(id === 'width' || id === 'height' || id === 'minMetal');
+  });
+};
+onNum('width', (mm) => (S.widthMM = Math.max(2, mm)));
+onNum('height', (mm) => (S.widthMM = Math.max(2, mm / aspect())));
+onNum('thick', (mm) => (S.thickMM = Math.max(0.3, mm)));
+onNum('depth', (mm) => (S.depthMM = mm));
+onNum('minMetal', (mm) => (S.minMetalMM = Math.max(0.1, mm)));
+onNum('minLine', (mm) => (S.minLineMM = Math.max(0.05, mm)));
+onNum('draft', (v) => (S.draftDeg = Math.min(10, v)), false);
+onNum('shrink', (v) => (S.shrinkPct = Math.min(15, v)), false);
+$('double').addEventListener('change', (e) => {
+  S.doubleSided = (e.target as HTMLInputElement).checked;
+  if (!S.doubleSided) S.piece = 'whole';
+  changed();
+});
+$('mode').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.m || b.dataset.m === S.mode) return;
+  S.mode = b.dataset.m as any;
+  S.minMetalMM = S.mode === 'cast' ? 1.3 : 0.6;
+  S.minLineMM = S.mode === 'cast' ? 0.8 : 0.4;
+  changed(true);
+});
+$('lineKind').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.k) return;
+  S.raised = b.dataset.k === 'raised';
+  changed();
+});
+$('fmt').addEventListener('change', (e) => {
+  S.fmt = (e.target as HTMLSelectElement).value as any;
+  save();
+});
+$('piece').addEventListener('change', (e) => {
+  S.piece = (e.target as HTMLSelectElement).value as any;
+  save();
+  renderFacts();
+});
+$('viewer').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (b?.dataset.view) preview?.view(b.dataset.view as any);
+});
+
+function fitsBed(x: number, y: number, z: number) {
+  const [bx, by, bz] = S.bed;
+  return z <= bz && ((x <= bx && y <= by) || (x <= by && y <= bx));
+}
+
+function renderFacts() {
+  if (!built || !design) return;
+  const b = built;
+  const grams = (b.volume / 1000) * 7.3; // pewter ~7.3 g/cm3
+  const pla = (b.volume / 1000) * 1.24;
+  const facts: [string, string][] = [
+    [`${fmtU(b.sizeX)} × ${fmtU(b.sizeY)}`, 'finished size'],
+    [fmtU(b.sizeZ), S.doubleSided ? 'total thickness' : 'thickness'],
+    S.mode === 'cast'
+      ? [`${Math.round(grams)} g`, `pewter, about ${(grams / 28.35).toFixed(1)} oz`]
+      : [`${Math.round(pla)} g`, 'PLA, solid'],
+  ];
+  $('facts').innerHTML = facts.map(([v, l]) => `<div><b>${v}</b><span>${l}</span></div>`).join('');
+
+  const w: string[] = [];
+  const m = b.mmPerPx;
+  const metal = S.minMetalMM;
+  if (b.depthClamped)
+    w.push(
+      S.doubleSided
+        ? `Line depth was limited to ${fmtU(b.depthUsed)} on each face so at least ${fmtU(metal)} of metal stays between the front and back grooves. Make the base thicker for deeper lines.`
+        : `Line depth was limited to ${fmtU(b.depthUsed)} so at least ${fmtU(metal)} of metal stays under each groove.`,
+    );
+  if (S.thickMM < metal) w.push(`The base is thinner than ${fmtU(metal)}. ${S.mode === 'cast' ? 'Pewter may not fill it.' : 'It may be fragile.'}`);
+  const hasLines = design.lines.d.some((v) => v);
+  if (!hasLines) w.push('No inner lines were found, so the piece is a plain shape. Check “Ink darkness” in step 2.');
+  else {
+    const thin = thinFraction(design.lines, S.minLineMM / m);
+    if (thin > 0.04) {
+      const pct = Math.round(thin * 100);
+      const why =
+        S.mode === 'print'
+          ? 'they may not show in the print.'
+          : S.raised
+            ? 'pewter may not fill ridges that thin.'
+            : 'grooves that thin leave fragile slivers in the mould and may not show in the metal.';
+      w.push(`About ${pct}% of the line work is thinner than ${fmtU(S.minLineMM)}: ${why} Raise “Line width” in step 2, or make the piece bigger.`);
+    }
+  }
+  const hm = holeMargin(design);
+  if (hm >= 0 && hm * m * (1 + (S.mode === 'cast' ? S.shrinkPct / 100 : 0)) < (S.mode === 'cast' ? 1.5 : 1.0))
+    w.push(`A hole is only ${fmtU(hm * m)} from the edge. Leave at least ${fmtU(S.mode === 'cast' ? 1.5 : 1.0)} of metal around holes.`);
+  let ex = { x: b.sizeX, y: b.sizeY, z: b.sizeZ };
+  if (S.doubleSided && S.piece === 'halves') {
+    const alongX = b.sizeX <= b.sizeY;
+    ex = alongX ? { x: b.sizeX * 2 + 6, y: b.sizeY, z: b.sizeZ / 2 } : { x: b.sizeX, y: b.sizeY * 2 + 6, z: b.sizeZ / 2 };
+  }
+  if (!fitsBed(ex.x, ex.y, ex.z))
+    w.push(
+      `Too big for the printer (${S.bed.join(' × ')} mm). ${S.piece === 'halves' ? 'Two halves side by side measure' : 'The piece measures'} ${ex.x.toFixed(0)} × ${ex.y.toFixed(0)} × ${ex.z.toFixed(1)} mm. Make it smaller${S.piece === 'halves' ? ' or export the whole piece' : ''}.`,
+    );
+  if (S.doubleSided && S.mode === 'cast' && S.piece === 'whole')
+    w.push('Double-sided pieces print best as “Two flat halves” (no supports), or standing on edge.');
+  const ul = $('warnings');
+  ul.innerHTML = '';
+  if (!w.length) {
+    const li = document.createElement('li');
+    li.className = 'ok';
+    li.textContent = S.mode === 'cast' ? 'Ready: walls are drafted, metal is thick enough, and it fits the printer.' : 'Ready: it fits the printer.';
+    ul.append(li);
+  }
+  for (const t of w) {
+    const li = document.createElement('li');
+    li.textContent = t;
+    ul.append(li);
+  }
+}
+
+// ---------------- export ----------------
+function exportBytes(): { bytes: Uint8Array; name: string; mime: string } | null {
+  if (!built) return null;
+  const base = (($('fname') as HTMLInputElement).value.trim() || 'drawing').replace(/[^\w\- ]+/g, '').replace(/\s+/g, '-');
+  let solid = built.solid;
+  let tmp = null;
+  const halves = S.doubleSided && S.piece === 'halves';
+  if (halves) solid = tmp = splitHalves(built);
+  const mesh = meshOf(solid);
+  if (tmp) freeSolid(tmp);
+  const nm = halves ? `${base}-halves` : base;
+  if (S.fmt === 'obj') return { bytes: toOBJ(mesh, nm), name: `${nm}.obj`, mime: 'text/plain' };
+  if (S.fmt === '3mf') return { bytes: to3MF(mesh, nm), name: `${nm}.3mf`, mime: 'model/3mf' };
+  return { bytes: toSTL(mesh, nm), name: `${nm}.stl`, mime: 'model/stl' };
+}
+
+async function saveFile() {
+  if (solidDirty || building) await rebuildSolid();
+  const out = exportBytes();
+  if (!out) return;
+  const claude = (window as any).claude;
+  if (claude?.use) {
+    try {
+      const dl = await claude.use('downloads');
+      if (dl) {
+        await dl.save({ filename: out.name, data: new Blob([out.bytes as BlobPart], { type: out.mime }) });
+        $('saveNote').textContent = `Saved ${out.name}.`;
+        return;
+      }
+    } catch (err) {
+      console.warn(err);
+    }
+  }
+  const url = URL.createObjectURL(new Blob([out.bytes as BlobPart], { type: 'application/octet-stream' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = out.name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  $('saveNote').textContent = `Saved ${out.name} (${(out.bytes.length / 1024 / 1024).toFixed(1)} MB) to your downloads.`;
+}
+$('btnSave').addEventListener('click', saveFile);
+
+if ('share' in navigator && 'canShare' in navigator) {
+  try {
+    const probe = new File([new Uint8Array(1)], 'x.stl', { type: 'model/stl' });
+    if (navigator.canShare({ files: [probe] })) $('btnShare').hidden = false;
+  } catch { /* no file sharing */ }
+}
+$('btnShare').addEventListener('click', async () => {
+  if (solidDirty || building) await rebuildSolid();
+  const out = exportBytes();
+  if (!out) return;
+  try {
+    await navigator.share({ files: [new File([out.bytes as BlobPart], out.name, { type: out.mime })], title: out.name });
+  } catch (err) {
+    if ((err as Error).name !== 'AbortError') toast('Sharing did not work here. Use Save file instead.');
+  }
+});
+
+// ---------------- settings ----------------
+$('btnSettings').addEventListener('click', () => ($('settings') as HTMLDialogElement).showModal());
+$('units').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.u) return;
+  S.units = b.dataset.u as any;
+  roundDiaMM = S.units === 'in' ? 3.175 : 3;
+  const r = $('rdia') as HTMLInputElement;
+  if (S.units === 'in') Object.assign(r, { min: '0.03', max: '0.5', step: '0.01', value: '0.125' });
+  else Object.assign(r, { min: '1', max: '12', step: '0.5', value: '3' });
+  changed();
+  updateDrawLabels();
+  renderFacts();
+  drawStage();
+});
+for (const [i, id] of ['bedX', 'bedY', 'bedZ'].entries())
+  $(id).addEventListener('change', () => {
+    const v = numVal(id);
+    if (isFinite(v) && v > 5) S.bed[i] = v;
+    changed();
+    renderFacts();
+  });
+$('btnResetDefaults').addEventListener('click', () => {
+  S = { ...DEFAULTS, bed: [...DEFAULTS.bed] as Settings['bed'] };
+  changed(true);
+  toast('Settings reset');
+});
+$('ver').textContent = `Version ${__APP_VERSION__}. Works offline once installed.`;
+// round-hole slider uses display units
+$('rdia').addEventListener('input', (e) => {
+  roundDiaMM = fromU(parseFloat((e.target as HTMLInputElement).value));
+  updateDrawLabels();
+});
+
+syncReliefInputs();
+updateDrawLabels();
+if (S.units === 'in') {
+  Object.assign($('rdia') as HTMLInputElement, { min: '0.03', max: '0.5', step: '0.01', value: '0.125' });
+  roundDiaMM = 3.175;
+}
+
+// offline install (only works on a normal web host, not inside a sandboxed frame)
+if ('serviceWorker' in navigator && location.protocol === 'https:' && window.top === window) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
+// start loading the geometry engine early
+initGeom().catch((e) => console.warn('geometry engine', e));
