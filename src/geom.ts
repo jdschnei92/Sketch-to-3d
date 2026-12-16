@@ -2,7 +2,7 @@
 import Module from 'manifold-3d';
 import wasmUrl from 'manifold-3d/manifold.wasm?url';
 import type { CrossSection as CS, Manifold as M } from 'manifold-3d';
-import { components, Design, edt, maskToPolygons, Pt } from './image';
+import { components, Design, edt, Mask, maskToPolygons, Pt } from './image';
 
 type Wasm = Awaited<ReturnType<typeof Module>>;
 let wasm: Wasm | null = null;
@@ -20,7 +20,9 @@ export interface ReliefParams {
   thickMM: number; // base plate total thickness
   lineDepthMM: number; // groove depth or ridge height, per face
   raisedMM: number; // height of filled raised shapes above the base
-  style: 'dome' | 'flat'; // domed pillows or crisp flat steps
+  style: 'dome' | 'flat' | 'sculpt'; // domed pillows, crisp flat steps, or sculpted relief
+  sculptZ?: Float32Array | null; // sculpted style: height (mm) above the base top per design pixel
+  sculptLines?: Mask | null; // sculpted style: the drawn lines to cut in
   bulgeMM: number; // dome height of the biggest shape
   bgBulge?: number; // how much the piece itself domes, as a share of bulgeMM
   depthMap?: Float32Array | null; // optional 0..1 extra height per design pixel (AI depth / shading)
@@ -74,7 +76,7 @@ function drafted(cs: CS, zWide: number, zNarrow: number, draftDeg: number): M {
 }
 
 export function buildSolid(d: Design, p: ReliefParams): Built {
-  if (p.style === 'dome') return buildDomed(d, p);
+  if (p.style === 'dome' || p.style === 'sculpt') return buildDomed(d, p);
   const { CrossSection, Manifold } = wasm!;
   const bw = d.bbox.x1 - d.bbox.x0;
   const mmPerPx = p.widthMM / Math.max(1, bw);
@@ -243,6 +245,11 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
   const { w, h } = d;
   const n = w * h;
   const z = new Float32Array(n).fill(zTop);
+  const sculpt = p.style === 'sculpt' && p.sculptZ && p.sculptZ.length === n;
+  const minMetal = p.minMetalMM;
+  if (sculpt) {
+    for (let i = 0; i < n; i++) if (d.solid.d[i]) z[i] += p.sculptZ![i];
+  } else {
   // shapes to dome: the raised shapes, or the whole piece when there are none
   let any = false;
   for (let i = 0; i < n; i++) if (d.raised.d[i]) { any = true; break; }
@@ -256,7 +263,6 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
   const Rmax = Math.max(1, ...R);
   const H = Math.max(0, p.bulgeMM);
   const lip = Math.min(0.4, H * 0.15); // a small crisp step so each shape reads clearly
-  const minMetal = p.minMetalMM;
   const maxSink = Math.max(0, zTop - (p.doubleSided ? minMetal / 2 : minMetal));
   for (let i = 0; i < n; i++) {
     const L = lab[i];
@@ -288,16 +294,18 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
   }
   // optional depth map (AI depth or shading) adds shape inside the piece
   if (p.depthMap && p.depthMM) for (let i = 0; i < n; i++) if (d.solid.d[i]) z[i] += p.depthMap[i] * p.depthMM;
+  }
   // soften the pillows a touch so the dome has no pixel steps
   blurInPlace(z, w, h, 1);
   // pen lines: grooves (or ridges) following the surface
   let depth = Math.max(0, p.lineDepthMM);
   let clamped = false;
   const lineIdx: number[] = [];
-  for (let i = 0; i < n; i++) if (d.lines.d[i]) lineIdx.push(i);
+  const lines = sculpt && p.sculptLines ? p.sculptLines : d.lines;
+  for (let i = 0; i < n; i++) if (lines.d[i]) lineIdx.push(i);
   if (lineIdx.length && depth > 0.01) {
     const notLine = new Uint8Array(n);
-    for (let i = 0; i < n; i++) notLine[i] = d.lines.d[i] ? 0 : 1;
+    for (let i = 0; i < n; i++) notLine[i] = lines.d[i] ? 0 : 1;
     const dl = edt(notLine, w, h);
     const draft = p.mode === 'cast' ? p.draftDeg : 0;
     const wall = depth * Math.tan((draft * Math.PI) / 180) + mmPerPx * 0.7; // horizontal run of the groove wall

@@ -39,7 +39,7 @@ async function getPipe(onProgress?: (pct: number) => void) {
 }
 
 /** Depth for the flattened drawing: 0..1 per pixel, 1 = nearest (raised). */
-export async function aiDepth(g: Gray, onProgress?: (pct: number) => void): Promise<Float32Array> {
+export async function aiDepth(g: Gray, onProgress?: (pct: number) => void, rgb?: { w: number; h: number; data: Uint8ClampedArray } | null): Promise<Float32Array> {
   const mock = (globalThis as any).__mockDepth as ((g: Gray) => Float32Array) | undefined;
   if (mock) return mock(g);
   const p = await getPipe(onProgress);
@@ -50,9 +50,16 @@ export async function aiDepth(g: Gray, onProgress?: (pct: number) => void): Prom
   const rgba = new Uint8ClampedArray(w * h * 4);
   for (let y = 0; y < h; y++)
     for (let x = 0; x < w; x++) {
-      const v = Math.round(255 * g.d[Math.min(g.h - 1, Math.floor(y / sc)) * g.w + Math.min(g.w - 1, Math.floor(x / sc))]);
+      const si = Math.min(g.h - 1, Math.floor(y / sc)) * g.w + Math.min(g.w - 1, Math.floor(x / sc));
       const o = (y * w + x) * 4;
-      rgba[o] = rgba[o + 1] = rgba[o + 2] = v;
+      if (rgb) {
+        rgba[o] = rgb.data[si * 4];
+        rgba[o + 1] = rgb.data[si * 4 + 1];
+        rgba[o + 2] = rgb.data[si * 4 + 2];
+      } else {
+        const v = Math.round(255 * g.d[si]);
+        rgba[o] = rgba[o + 1] = rgba[o + 2] = v;
+      }
       rgba[o + 3] = 255;
     }
   const img = new tf.RawImage(rgba, w, h, 4);
