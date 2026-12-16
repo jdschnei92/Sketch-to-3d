@@ -145,14 +145,19 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
 
   // outer round-over for the flat style: trim the body with a rounded envelope
   {
-    const floor = Math.min(zTop * 0.5, p.doubleSided ? p.minMetalMM / 2 : p.minMetalMM);
-    const { r, drop } = edgeProfile(p, zTop, floor);
+    // fully round: the half-round spans the whole height, raised shapes included
+    let anyRaised = false;
+    for (let i = 0; i < d.raised.d.length && !anyRaised; i++) if (d.raised.d[i]) anyRaised = true;
+    const zRef = p.edge === 'full' && anyRaised ? zTop + Math.max(0, p.raisedMM) : zTop;
+    const { r, drop, floor } = edgeProfile(p, zRef, Math.min(zTop * 0.5, p.doubleSided ? p.minMetalMM / 2 : p.minMetalMM));
     if (r > 0.05) {
       const n = d.w * d.h;
       const ze = new Float32Array(n).fill(zTop + 60);
+      const de = smoothEdgeDist(d, mmPerPx);
+      const inset = p.edge === 'full' ? mmPerPx * 0.9 : 0;
       for (let i = 0; i < n; i++) {
-        const dd = d.distOuter[i] * mmPerPx;
-        if (dd < r) ze[i] = Math.max(floor, zTop - drop(dd));
+        const dd = Math.max(0, de[i] - inset);
+        if (dd < r) ze[i] = Math.max(floor, zRef - drop(dd));
       }
       const pad = 3;
       const dPad = { ...d, bbox: { x0: Math.max(0, d.bbox.x0 - pad), y0: Math.max(0, d.bbox.y0 - pad), x1: Math.min(d.w, d.bbox.x1 + pad), y1: Math.min(d.h, d.bbox.y1 + pad) } };
@@ -319,15 +324,21 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
   }
   // outer edge profile: soften the rim where the face meets the side
   {
-    const floor = Math.min(zTop * 0.5, p.doubleSided ? minMetal / 2 : minMetal);
-    const { r, drop } = edgeProfile(p, zTop, floor);
-    if (r > 0)
+    const { r, drop, floor } = edgeProfile(p, zTop, Math.min(zTop * 0.5, p.doubleSided ? minMetal / 2 : minMetal));
+    if (r > 0) {
+      const de = smoothEdgeDist(d, mmPerPx);
+      const full = p.edge === 'full';
+      const inset = full ? mmPerPx * 0.9 : 0; // edge pixels sit about a pixel in from the true outline
       for (let i = 0; i < n; i++) {
-        if (!d.solid.d[i]) continue;
-        const dd = d.distOuter[i] * mmPerPx;
+        if (!d.solid.d[i]) {
+          if (full) z[i] = floor; // so the surface meets the outline at the seam, not at full height
+          continue;
+        }
+        const dd = Math.max(0, de[i] - inset);
         if (dd >= r) continue;
         z[i] = Math.max(Math.min(z[i], floor + 0.05), z[i] - drop(dd));
       }
+    }
   }
   return { z, depth, clamped };
 }
@@ -338,7 +349,17 @@ function edgeProfile(p: ReliefParams, zTop: number, floor: number) {
   const room = Math.max(0, zTop - floor);
   const r = kind === 'square' ? 0 : kind === 'full' ? zTop : Math.min(room, Math.max(0, p.edgeMM ?? 0.6));
   const drop = (dd: number) => (dd >= r ? 0 : kind === 'chamfer' ? r - dd : r - Math.sqrt(Math.max(0, r * r - (r - dd) * (r - dd))));
-  return { r, drop };
+  // fully round wraps the whole side: the faces meet at a thin seam, so no flat wall is left
+  return { r, drop, floor: kind === 'full' ? 0.02 : floor };
+}
+
+/** Distance to the outer edge in mm, lightly smoothed so the rounded side has no pixel steps. */
+function smoothEdgeDist(d: Design, mmPerPx: number): Float32Array {
+  const a = new Float32Array(d.distOuter.length);
+  for (let i = 0; i < a.length; i++) a[i] = d.distOuter[i] * mmPerPx;
+  boxBlurFast(a, d.w, d.h, 1);
+  boxBlurFast(a, d.w, d.h, 1);
+  return a;
 }
 
 /** Box blur in place, sliding window (cost does not grow with r). */
