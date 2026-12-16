@@ -100,3 +100,7 @@ padding:10px 16px;border-radius:12px;opacity:0;transition:opacity .2s;pointer-ev
 .btn.wide{width:100%;margin-top:6px}
 .sw.sunk{background:#6c737a}
 #adv2 .row,#adv3 .seg{margin-top:10px}
+.cmp{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.cmp figure{margin:0}
+.cmp canvas{width:100%;height:auto;border-radius:10px;background:#fff;border:1px solid #0002}
+.cmp figcaption{font-size:13px;text-align:center;opacity:.7;margin-top:2px}

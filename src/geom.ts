@@ -26,6 +26,7 @@ export interface ReliefParams {
   depthMap?: Float32Array | null; // optional 0..1 extra height per design pixel (AI depth / shading)
   depthMM?: number; // how much the depth map adds at its highest
   edge?: 'square' | 'round' | 'full' | 'chamfer'; // outer edge profile (domed style)
+  finishMM?: number; // final smoothing radius over the whole surface (domed style)
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -284,6 +285,15 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
     }
     if (clamped) depth = Math.min(depth, zTop - floor);
   }
+  // final smoothing pass: blur the finished surface inside the piece only
+  const fr = Math.round((p.finishMM || 0) / mmPerPx);
+  if (fr >= 1) {
+    const m = new Float32Array(n), zm = new Float32Array(n);
+    for (let i = 0; i < n; i++) if (d.solid.d[i]) (m[i] = 1), (zm[i] = z[i]);
+    const r1 = Math.max(1, Math.round(fr * 0.6));
+    for (let pass = 0; pass < 2; pass++) (boxBlurFast(zm, w, h, r1), boxBlurFast(m, w, h, r1));
+    for (let i = 0; i < n; i++) if (d.solid.d[i] && m[i] > 1e-4) z[i] = zm[i] / m[i];
+  }
   // outer edge profile: soften the rim where the face meets the side
   const edge = p.edge || 'square';
   if (edge !== 'square') {
@@ -298,6 +308,28 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
     }
   }
   return { z, depth, clamped };
+}
+
+/** Box blur in place, sliding window (cost does not grow with r). */
+function boxBlurFast(a: Float32Array, w: number, h: number, r: number) {
+  const tmp = new Float32Array(a.length);
+  for (let y = 0; y < h; y++) {
+    let acc = 0, cnt = 0;
+    const o = y * w;
+    for (let x = -r; x < w; x++) {
+      if (x + r < w) (acc += a[o + x + r]), cnt++;
+      if (x - r - 1 >= 0) (acc -= a[o + x - r - 1]), cnt--;
+      if (x >= 0) tmp[o + x] = acc / cnt;
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let acc = 0, cnt = 0;
+    for (let y = -r; y < h; y++) {
+      if (y + r < h) (acc += tmp[(y + r) * w + x]), cnt++;
+      if (y - r - 1 >= 0) (acc -= tmp[(y - r - 1) * w + x]), cnt--;
+      if (y >= 0) a[y * w + x] = acc / cnt;
+    }
+  }
 }
 
 function blurInPlace(a: Float32Array, w: number, h: number, r: number) {

@@ -86,6 +86,8 @@
         <input id="smooth" type="range" min="0" max="20" step="1" value="4">
       </div>
       <button class="btn wide" id="btnSuggest" hidden>✨ AI suggest (Gemini)</button>
+      <button class="btn wide" id="btnClean" hidden>✨ Clean up drawing (AI)</button>
+      <button class="btn wide" id="btnUnclean" hidden>Back to my original drawing</button>
       <p class="note" id="aiDesc" hidden></p>
       <button class="btn primary big wide" id="btnToRelief">Next: see it in 3D</button>
       <div class="legend"><span class="sw solid"></span>Base <span class="sw raised"></span>Shape <span class="sw sunk"></span>Sunk <span class="sw line"></span>Line <span class="sw hole"></span>Hole</div>
@@ -153,6 +155,10 @@
       <div class="ctl" id="bulgeCtl">
         <label for="bulge">Bulge <output id="bulgeOut"></output></label>
         <input id="bulge" type="range" min="0" max="8" step="0.1">
+      </div>
+      <div class="ctl" id="finishCtl">
+        <label for="finish">Smooth finish <output id="finishOut"></output></label>
+        <input id="finish" type="range" min="0" max="3" step="0.05">
       </div>
       <label class="toggle"><input type="checkbox" id="aiOn"> <span>AI depth (free, runs on this phone)</span></label>
       <div class="ctl" id="aiCtl" hidden>
@@ -294,6 +300,21 @@
       <button class="btn primary" value="ok">Done</button>
     </div>
     <p class="note small" id="ver"></p>
+  </form>
+</dialog>
+
+<dialog id="cleanDlg">
+  <form method="dialog" class="sheet">
+    <h2>Cleaned-up drawing</h2>
+    <div class="cmp">
+      <figure><canvas id="cleanBefore"></canvas><figcaption>Yours</figcaption></figure>
+      <figure><canvas id="cleanAfter"></canvas><figcaption>Cleaned up</figcaption></figure>
+    </div>
+    <p class="note" id="cleanNote"></p>
+    <div class="row">
+      <button class="btn" value="keep">Keep mine</button>
+      <button class="btn primary" value="use">Use cleaned</button>
+    </div>
   </form>
 </dialog>
 

@@ -8,7 +8,7 @@ import { to3MF, toOBJ, toSTL } from './export';
 import { Preview } from './preview';
 import { sampleCanvas } from './sample';
 import { aiDepth } from './ai';
-import { getKey, getModel, setKey, setModel, suggest } from './gemini';
+import { cleanUp, getKey, getModel, setKey, setModel, suggest } from './gemini';
 
 declare const __APP_VERSION__: string;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -28,6 +28,7 @@ interface Settings {
   bgBulgePct: number;
   aiOn: boolean;
   edge: 'square' | 'round' | 'full' | 'chamfer';
+  finishMM: number;
   aiMM: number;
   shadeMM: number;
   raised: boolean;
@@ -40,7 +41,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, edge: 'round', aiMM: 2, shadeMM: 0, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, aiMM: 2, shadeMM: 0, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -57,6 +58,7 @@ const save = () => {
 let photo: ImageData | null = null;
 let corners: Pt[] = [];
 let flat: Gray | null = null;
+let origFlat: Gray | null = null; // the photo's own drawing while a cleaned-up version is in use
 let design: Design | null = null;
 const dp: DesignParams = {
   fillMode: 'raised', threshold: 0.6, gapFill: 5, speck: 60, lineBoost: 0, rimPx: 6, smoothPx: 4, snap: true, autoFill: true,
@@ -225,6 +227,8 @@ $('camShoot').addEventListener('click', async () => {
 function processPaper(resetThreshold: boolean) {
   if (!photo) return;
   flat = flatten(warp(photo, corners));
+  origFlat = null;
+  $('btnUnclean').hidden = true;
   design = null;
   dp.editOuter = null; // hand edits belong to the old straightening
   dp.editRaised = null;
@@ -697,7 +701,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edge, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edge, finishMM: S.finishMM, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -769,6 +773,12 @@ function syncReliefInputs() {
   $('raisedHCtl').hidden = S.style === 'dome';
   $('bgCtl').hidden = S.style !== 'dome';
   ($('bgBulge') as HTMLInputElement).value = String(S.bgBulgePct);
+  $('finishCtl').hidden = S.style !== 'dome';
+  const fs = $('finish') as HTMLInputElement;
+  if (S.units === 'in') Object.assign(fs, { max: '0.12', step: '0.002' });
+  else Object.assign(fs, { max: '3', step: '0.05' });
+  fs.value = String(+toU(S.finishMM).toFixed(3));
+  $('finishOut').textContent = S.finishMM > 0 ? fmtU(S.finishMM) : 'off';
   ($('aiOn') as HTMLInputElement).checked = S.aiOn;
   $('aiCtl').hidden = !S.aiOn;
   const as = $('aiAmt') as HTMLInputElement;
@@ -874,6 +884,13 @@ $('aiOn').addEventListener('change', (e) => {
   S.aiOn = (e.target as HTMLInputElement).checked;
   changed();
   ensureAI();
+});
+$('finish').addEventListener('input', (e) => {
+  S.finishMM = fromU(parseFloat((e.target as HTMLInputElement).value));
+  $('finishOut').textContent = S.finishMM > 0 ? fmtU(S.finishMM) : 'off';
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
 });
 $('aiAmt').addEventListener('input', (e) => {
   S.aiMM = fromU(parseFloat((e.target as HTMLInputElement).value));
@@ -1111,7 +1128,68 @@ $('gemKey').addEventListener('change', (e) => {
 $('gemModel').addEventListener('change', (e) => setModel((e.target as HTMLInputElement).value));
 function syncSuggest() {
   $('btnSuggest').hidden = !getKey();
+  $('btnClean').hidden = !getKey();
 }
+function grayToCanvas(g: Gray, c: HTMLCanvasElement) {
+  const sc = Math.min(1, 600 / Math.max(g.w, g.h));
+  c.width = Math.round(g.w * sc);
+  c.height = Math.round(g.h * sc);
+  const ctx = c.getContext('2d')!;
+  const im = ctx.createImageData(c.width, c.height);
+  for (let y = 0; y < c.height; y++)
+    for (let x = 0; x < c.width; x++) {
+      const v = 255 * g.d[Math.min(g.h - 1, Math.floor(y / sc)) * g.w + Math.min(g.w - 1, Math.floor(x / sc))];
+      const o = (y * c.width + x) * 4;
+      im.data[o] = im.data[o + 1] = im.data[o + 2] = v;
+      im.data[o + 3] = 255;
+    }
+  ctx.putImageData(im, 0, 0);
+}
+function swapFlat(g: Gray) {
+  flat = g;
+  dp.editOuter = null;
+  dp.editRaised = null;
+  rebuildDesign();
+  drawStage();
+  solidDirty = true;
+}
+$('btnClean').addEventListener('click', async () => {
+  if (!flat) return;
+  const b = $('btnClean') as HTMLButtonElement;
+  b.disabled = true;
+  b.textContent = 'Cleaning up… (can take 20–60 s)';
+  try {
+    const src = origFlat || flat;
+    const res = await cleanUp(src);
+    grayToCanvas(src, $('cleanBefore') as HTMLCanvasElement);
+    grayToCanvas(res.gray, $('cleanAfter') as HTMLCanvasElement);
+    $('cleanNote').textContent = res.note || '';
+    const dlg = $('cleanDlg') as HTMLDialogElement;
+    dlg.returnValue = '';
+    dlg.showModal();
+    dlg.addEventListener('close', () => {
+      if (dlg.returnValue !== 'use') return;
+      if (!origFlat) origFlat = flat;
+      swapFlat(res.gray);
+      $('btnUnclean').hidden = false;
+      toast('Using the cleaned-up drawing');
+    }, { once: true });
+  } catch (e: any) {
+    console.error(e);
+    toast(`Clean-up didn't work: ${e?.message || e}`, 5000);
+  } finally {
+    b.disabled = false;
+    b.textContent = '✨ Clean up drawing (AI)';
+  }
+});
+$('btnUnclean').addEventListener('click', () => {
+  if (!origFlat) return;
+  const g = origFlat;
+  origFlat = null;
+  $('btnUnclean').hidden = true;
+  swapFlat(g);
+  toast('Back to your original drawing');
+});
 syncSuggest();
 $('btnSuggest').addEventListener('click', async () => {
   if (!flat || !design) return;
