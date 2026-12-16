@@ -28,17 +28,18 @@ Look at what the drawing shows and answer in JSON with:
 - "holes": points where a real hole through the piece is clearly intended (for example a hanging hole), usually none
 Points are [y, x] scaled 0-1000 over the image. Put every point well inside a closed drawn shape, never on a line. Leave the plain background out.`;
 
+// plain JSON Schema (Interactions API structured output)
+const pointList = { type: 'array', items: { type: 'array', items: { type: 'number' } } };
 const schema = {
-  type: 'OBJECT',
-  properties: {
-    title: { type: 'STRING' },
-    description: { type: 'STRING' },
-    raise: { type: 'ARRAY', items: { type: 'ARRAY', items: { type: 'NUMBER' } } },
-    sink: { type: 'ARRAY', items: { type: 'ARRAY', items: { type: 'NUMBER' } } },
-    holes: { type: 'ARRAY', items: { type: 'ARRAY', items: { type: 'NUMBER' } } },
-  },
+  type: 'object',
+  properties: { title: { type: 'string' }, description: { type: 'string' }, raise: pointList, sink: pointList, holes: pointList },
   required: ['title', 'description', 'raise', 'sink', 'holes'],
 };
+// the same schema in the older generateContent style (fallback only)
+const upper = (o: any): any =>
+  Array.isArray(o) ? o.map(upper) : o && typeof o === 'object'
+    ? Object.fromEntries(Object.entries(o).map(([k, v]) => [k, k === 'type' ? String(v).toUpperCase() : upper(v)]))
+    : o;
 
 function grayToJpeg(g: Gray): string {
   const sc = Math.min(1, 1024 / Math.max(g.w, g.h));
@@ -59,24 +60,60 @@ function grayToJpeg(g: Gray): string {
   return c.toDataURL('image/jpeg', 0.85).split(',')[1];
 }
 
-async function call(model: string, key: string, img: string) {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+const API = 'https://generativelanguage.googleapis.com/v1beta';
+
+async function post(url: string, key: string, body: unknown, extra: Record<string, string> = {}) {
+  const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: PROMPT }, { inline_data: { mime_type: 'image/jpeg', data: img } }] }],
-      generationConfig: { responseMimeType: 'application/json', responseSchema: schema, temperature: 0.2 },
-    }),
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, ...extra },
+    body: JSON.stringify(body),
   });
-  const body = await res.json().catch(() => ({}));
+  const json = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = body?.error?.message || res.statusText;
-    const err = new Error(msg) as Error & { status: number };
+    const err = new Error(json?.error?.message || res.statusText || 'Request failed') as Error & { status: number };
     err.status = res.status;
     throw err;
   }
-  const text = body?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || '';
+  return json;
+}
+
+// Interactions API (current); store:false so Google doesn't keep the drawing as a saved interaction
+async function callInteractions(model: string, key: string, img: string) {
+  const out = await post(`${API}/interactions`, key, {
+    model,
+    store: false,
+    input: [
+      { type: 'text', text: PROMPT },
+      { type: 'image', data: img, mime_type: 'image/jpeg' },
+    ],
+    response_format: { type: 'text', mime_type: 'application/json', schema },
+  }, { 'Api-Revision': '2026-05-20' });
+  if (typeof out.output_text === 'string') return JSON.parse(out.output_text);
+  const steps: any[] = out.steps || [];
+  const last = [...steps].reverse().find((st) => st.type === 'model_output');
+  const text = (last?.content || []).filter((c: any) => c.type === 'text').map((c: any) => c.text).join('');
   return JSON.parse(text);
+}
+
+// older generateContent API, used only if the call above is refused
+async function callLegacy(model: string, key: string, img: string) {
+  const out = await post(`${API}/models/${encodeURIComponent(model)}:generateContent`, key, {
+    contents: [{ parts: [{ text: PROMPT }, { inline_data: { mime_type: 'image/jpeg', data: img } }] }],
+    generationConfig: { responseMimeType: 'application/json', responseSchema: upper(schema) },
+  });
+  const text = out?.candidates?.[0]?.content?.parts?.map((p: any) => p.text || '').join('') || '';
+  return JSON.parse(text);
+}
+
+const fatal = (e: any) => e?.status === 401 || e?.status === 403 || e?.status === 429 || (e?.status === 400 && /api key/i.test(e.message));
+
+async function call(model: string, key: string, img: string) {
+  try {
+    return await callInteractions(model, key, img);
+  } catch (e) {
+    if (fatal(e)) throw e;
+    return await callLegacy(model, key, img);
+  }
 }
 
 export async function suggest(g: Gray): Promise<Suggestion> {
@@ -92,9 +129,8 @@ export async function suggest(g: Gray): Promise<Suggestion> {
       break;
     } catch (e: any) {
       last = e;
-      // bad key or blocked request: trying another model won't help
-      if (e.status === 400 && /key/i.test(e.message)) break;
-      if (e.status === 401 || e.status === 403) break;
+      // bad key, blocked, or out of free requests: another model won't help
+      if (fatal(e) && e.status !== 429) break;
     }
   }
   if (!out) throw last || new Error('No answer');
