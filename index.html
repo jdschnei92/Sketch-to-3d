@@ -150,12 +150,24 @@
     <ul class="warn" id="warnings"></ul>
     <div class="panel">
       <div class="seg" id="style">
-        <button data-s="dome" class="on">Domed</button>
+        <button data-s="sculpt" class="on">Sculpted</button>
+        <button data-s="dome">Domed</button>
         <button data-s="flat">Flat</button>
       </div>
       <div class="ctl" id="bulgeCtl">
         <label for="bulge">Bulge <output id="bulgeOut"></output></label>
         <input id="bulge" type="range" min="0" max="8" step="0.1">
+      </div>
+      <div id="sculptBox">
+        <div class="ctl">
+          <label for="squash">Depth <output id="squashOut"></output></label>
+          <input id="squash" type="range" min="0" max="100" step="1">
+          <div class="ends"><span>Coin flat</span><span>Half relief</span></div>
+        </div>
+        <div class="ctl">
+          <label for="folds">Folds from shading <output id="foldsOut"></output></label>
+          <input id="folds" type="range" min="0" max="3" step="0.05">
+        </div>
       </div>
       <div class="ctl">
         <label for="edgeR">Round-over (outer edge) <output id="edgeROut"></output></label>

@@ -178,6 +178,29 @@ const dist = (a: Pt, b: Pt) => Math.hypot(a[0] - b[0], a[1] - b[1]);
 
 /** Straighten the quad to a rectangle, returning grayscale at working resolution. */
 export function warp(img: ImageData, q: Pt[]): Gray {
+  return warpGray(toGray(img), q);
+}
+
+/** Straightened colour copy (RGBA bytes) at the same size as warp(), for the AI depth model. */
+export function warpRGB(img: ImageData, q: Pt[]): { w: number; h: number; data: Uint8ClampedArray } {
+  const n = img.width * img.height;
+  const ch = [0, 1, 2].map((c) => {
+    const d = new Float32Array(n);
+    for (let i = 0; i < n; i++) d[i] = img.data[i * 4 + c] / 255;
+    return warpGray({ w: img.width, h: img.height, d }, q);
+  });
+  const { w, h } = ch[0];
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let i = 0; i < w * h; i++) {
+    data[i * 4] = ch[0].d[i] * 255;
+    data[i * 4 + 1] = ch[1].d[i] * 255;
+    data[i * 4 + 2] = ch[2].d[i] * 255;
+    data[i * 4 + 3] = 255;
+  }
+  return { w, h, data };
+}
+
+function warpGray(g: Gray, q: Pt[]): Gray {
   const wq = Math.max(dist(q[0], q[1]), dist(q[3], q[2]));
   const hq = Math.max(dist(q[0], q[3]), dist(q[1], q[2]));
   const s = WORK / Math.max(wq, hq);
@@ -189,7 +212,6 @@ export function warp(img: ImageData, q: Pt[]): Gray {
     [w, h],
     [0, h],
   ]);
-  const g = toGray(img);
   const d = new Float32Array(w * h);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {

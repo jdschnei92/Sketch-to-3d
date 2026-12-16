@@ -1,8 +1,9 @@
 import './style.css';
 import {
   autoThreshold, bitmapToImageData, buildDesign, components, Design, DesignParams, detectPaper, flatten,
-  Gray, holeMargin, loadBitmap, maskToControls, Pt, splinePoints, thinFraction, warp,
+  Gray, holeMargin, loadBitmap, maskToControls, Pt, splinePoints, thinFraction, warp, warpRGB,
 } from './image';
+import { sculptBase, SculptBase, sculptHeight, blur as sBlur } from './sculpt';
 import { buildSolid, Built, freeSolid, initGeom, meshOf, ReliefParams, splitHalves } from './geom';
 import { to3MF, toOBJ, toSTL } from './export';
 import { Preview } from './preview';
@@ -23,8 +24,10 @@ interface Settings {
   thickMM: number;
   depthMM: number;
   raisedMM: number;
-  style: 'dome' | 'flat';
+  style: 'dome' | 'flat' | 'sculpt';
   bulgeMM: number;
+  squashPct: number;
+  foldsMM: number;
   bgBulgePct: number;
   aiOn: boolean;
   edge: 'square' | 'round' | 'full' | 'chamfer';
@@ -44,7 +47,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'sculpt', bulgeMM: 2.5, squashPct: 50, foldsMM: 0.8, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -61,6 +64,8 @@ const save = () => {
 let photo: ImageData | null = null;
 let corners: Pt[] = [];
 let flat: Gray | null = null;
+let warped: Gray | null = null; // straightened image before lighting correction (keeps shading)
+let warpedRGB: { w: number; h: number; data: Uint8ClampedArray } | null = null;
 let origFlat: Gray | null = null;
 let shadeMap: Float32Array | null = null; // Gemini height map (0..1) for the current drawing
 let shadeFor: Gray | null = null; // the photo's own drawing while a cleaned-up version is in use
@@ -231,7 +236,9 @@ $('camShoot').addEventListener('click', async () => {
 
 function processPaper(resetThreshold: boolean) {
   if (!photo) return;
-  flat = flatten(warp(photo, corners));
+  warped = warp(photo, corners);
+  warpedRGB = null;
+  flat = flatten(warped);
   origFlat = null;
   $('btnUnclean').hidden = true;
   design = null;
@@ -712,6 +719,30 @@ function reliefParams(): ReliefParams {
   };
 }
 
+// ---- sculpted style: slow base once per drawing, fast height per slider move ----
+let sculptCache: { design: Design; flat: Gray; depth: Float32Array | null; base: SculptBase } | null = null;
+function getSculptBase(): SculptBase | null {
+  if (!design || !flat || flat.w !== design.w || flat.h !== design.h) return null;
+  const depth = S.aiOn && aiMap && aiFor === flat && S.aiMM > 0 ? aiMap : null;
+  if (sculptCache && sculptCache.design === design && sculptCache.flat === flat && sculptCache.depth === depth) return sculptCache.base;
+  // shading comes from the photo itself; a cleaned-up drawing has none, so it uses the clean lines
+  const tone = !origFlat && warped && warped.w === flat.w && warped.h === flat.h ? warped : flat;
+  const base = sculptBase(design, { flat, tone, depth });
+  sculptCache = { design, flat, depth, base };
+  return base;
+}
+function sculptZ(base: SculptBase): Float32Array {
+  const z = sculptHeight(base, { heightMM: S.bulgeMM, squash: S.squashPct / 100, foldsMM: S.foldsMM, depthMM: S.aiMM });
+  // Gemini AI shading, when made, adds its shape on top
+  if (S.aiShadeOn && shadeMap && shadeFor === flat && S.aiShadeMM > 0 && shadeMap.length === z.length) {
+    const d = base.design;
+    const sm = sBlur(shadeMap, d.w, d.h, Math.max(1, Math.round(Math.max(d.w, d.h) * 0.008)));
+    const k = S.aiShadeMM * (0.25 + 0.75 * S.squashPct / 100);
+    for (let i = 0; i < z.length; i++) if (d.solid.d[i]) z[i] += sm[i] * k;
+  }
+  return z;
+}
+
 async function rebuildSolid() {
   if (!design) return;
   if (building) {
@@ -723,7 +754,18 @@ async function rebuildSolid() {
   try {
     await initGeom();
     await new Promise((r) => setTimeout(r, 16));
-    const next = buildSolid(design, reliefParams());
+    const rp = reliefParams();
+    let d = design;
+    if (S.style === 'sculpt') {
+      const base = getSculptBase();
+      if (base) {
+        d = base.design;
+        rp.sculptZ = sculptZ(base);
+        rp.sculptLines = base.lines;
+        rp.depthMap = null;
+      }
+    }
+    const next = buildSolid(d, rp);
     freeSolid(built?.solid);
     built = next;
     preview?.setMesh(meshOf(built.solid));
@@ -768,14 +810,22 @@ function syncReliefInputs() {
   segSet('mode', 'm', S.mode);
   segSet('style', 's', S.style);
   segSet('edge', 'e', S.edge);
-  const bv = S.style === 'dome' ? S.bulgeMM : S.raisedMM;
+  const bv = S.style !== 'flat' ? S.bulgeMM : S.raisedMM;
   const bs = $('bulge') as HTMLInputElement;
   if (S.units === 'in') Object.assign(bs, { max: '0.32', step: '0.005' });
   else Object.assign(bs, { max: '8', step: '0.1' });
   bs.value = String(+toU(bv).toFixed(3));
-  $('bulge').previousElementSibling!.firstChild!.textContent = S.style === 'dome' ? 'Bulge ' : 'Raised shapes ';
+  $('bulge').previousElementSibling!.firstChild!.textContent = S.style === 'sculpt' ? 'Height ' : S.style === 'dome' ? 'Bulge ' : 'Raised shapes ';
+  $('sculptBox').hidden = S.style !== 'sculpt';
+  ($('squash') as HTMLInputElement).value = String(S.squashPct);
+  $('squashOut').textContent = S.squashPct < 20 ? 'coin flat' : S.squashPct > 80 ? 'half relief' : `${S.squashPct}%`;
+  const fo = $('folds') as HTMLInputElement;
+  if (S.units === 'in') Object.assign(fo, { max: '0.12', step: '0.002' });
+  else Object.assign(fo, { max: '3', step: '0.05' });
+  fo.value = String(+toU(S.foldsMM).toFixed(3));
+  $('foldsOut').textContent = S.foldsMM > 0 ? fmtU(S.foldsMM) : 'off';
   $('bulgeOut').textContent = fmtU(bv);
-  $('raisedHCtl').hidden = S.style === 'dome';
+  $('raisedHCtl').hidden = S.style !== 'flat';
   $('bgCtl').hidden = S.style !== 'dome';
   ($('bgBulge') as HTMLInputElement).value = String(S.bgBulgePct);
   const es = $('edgeR') as HTMLInputElement;
@@ -784,7 +834,7 @@ function syncReliefInputs() {
   es.value = String(+toU(S.edgeMM).toFixed(3));
   es.disabled = S.edge === 'full';
   $('edgeROut').textContent = S.edge === 'full' ? 'fully round' : S.edgeMM > 0 ? fmtU(S.edgeMM) : 'square';
-  $('finishCtl').hidden = S.style !== 'dome';
+  $('finishCtl').hidden = S.style === 'flat';
   $('aiShadeBox').hidden = !(shadeMap && shadeFor === flat);
   ($('aiShadeOn') as HTMLInputElement).checked = S.aiShadeOn;
   const ss = $('aiShadeAmt') as HTMLInputElement;
@@ -890,7 +940,10 @@ async function ensureAI() {
   note.textContent = 'Starting AI depth… the first time it downloads about 27 MB, then it works offline.';
   const g = flat;
   try {
-    const m = await aiDepth(g, (pct) => (note.textContent = `Downloading AI depth model… ${pct}%`));
+    // the model sees the original colour image (shine and shadow tell it the most), unless a cleaned-up drawing is in use
+    let rgb: { w: number; h: number; data: Uint8ClampedArray } | null = null;
+    if (!origFlat && photo && warped && warped.w === g.w && warped.h === g.h) rgb = warpedRGB ||= warpRGB(photo, corners);
+    const m = await aiDepth(g, (pct) => (note.textContent = `Downloading AI depth model… ${pct}%`), rgb);
     aiMap = m;
     aiFor = g;
     note.hidden = true;
@@ -966,9 +1019,23 @@ $('style').addEventListener('click', (e) => {
 });
 $('bulge').addEventListener('input', (e) => {
   const v = parseFloat((e.target as HTMLInputElement).value);
-  if (S.style === 'dome') S.bulgeMM = fromU(v);
+  if (S.style !== 'flat') S.bulgeMM = fromU(v);
   else S.raisedMM = fromU(v);
   $('bulgeOut').textContent = fmtU(fromU(v));
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
+});
+$('squash').addEventListener('input', (e) => {
+  S.squashPct = parseFloat((e.target as HTMLInputElement).value);
+  $('squashOut').textContent = S.squashPct < 20 ? 'coin flat' : S.squashPct > 80 ? 'half relief' : `${S.squashPct}%`;
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
+});
+$('folds').addEventListener('input', (e) => {
+  S.foldsMM = fromU(parseFloat((e.target as HTMLInputElement).value));
+  $('foldsOut').textContent = S.foldsMM > 0 ? fmtU(S.foldsMM) : 'off';
   save();
   solidDirty = true;
   rebuildSolidSoon();
@@ -1039,10 +1106,10 @@ function renderFacts() {
         : `Line depth was limited to ${fmtU(b.depthUsed)} so at least ${fmtU(metal)} of metal stays under each groove.`,
     );
   if (S.thickMM < metal) w.push(`The base is thinner than ${fmtU(metal)}. ${S.mode === 'cast' ? 'Pewter may not fill it.' : 'It may be fragile.'}`);
-  const hasLines = design.lines.d.some((v) => v);
+  const hasLines = S.style === 'sculpt' || design.lines.d.some((v) => v);
   if (!hasLines) w.push('No inner lines were found, so the piece is a plain shape. Check “Ink darkness” under Advanced in step 2.');
   else {
-    const thin = thinFraction(design.lines, S.minLineMM / m);
+    const thin = thinFraction(S.style === 'sculpt' && sculptCache?.design === design ? sculptCache.base.lines : design.lines, S.minLineMM / m);
     if (thin > 0.04) {
       const pct = Math.round(thin * 100);
       const why =
