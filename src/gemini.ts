@@ -154,7 +154,8 @@ const CLEAN_PROMPT = (w: number, h: number) => `This is a photo of a rough hand 
 Rules:
 - Use exactly viewBox="0 0 ${w} ${h}" and keep every part in the same place and size as in the photo; trace over the drawing, do not recompose it.
 - Draw each intended line ONCE as a smooth path (merge sketchy, doubled or wobbly strokes into one clean curve).
-- Close shapes that are clearly meant to be closed. Make circles and ovals true circles/ellipses where intended.
+- Stay faithful to the artist's hand: follow their shapes and proportions closely; do not turn freehand forms into perfect geometric shapes. Smooth out wobbles and jitter into flowing curves, but keep the character of the drawing.
+- Close shapes that are clearly meant to be closed.
 - Areas that are coloured in solid stay solid black fills. Ignore pencil shading, smudges, paper texture and any writing that is not part of the art.
 - Black only: stroke="#000" fill="none" for lines (fill="#000" only for solid areas), stroke-width about ${Math.max(3, Math.round(Math.max(w, h) / 140))}, stroke-linecap="round", stroke-linejoin="round".
 - No background rectangle, no text elements, no images, no scripts, no styles.
@@ -167,18 +168,25 @@ const cleanSchema = {
 };
 
 /** Keep only plain drawing elements from the SVG the model returned. */
-function sanitizeSvg(src: string, w: number, h: number): string {
+function sanitizeSvg(src: string, w: number, h: number, gradients = false): string {
   const doc = new DOMParser().parseFromString(src, 'image/svg+xml');
   const root = doc.documentElement;
   if (!root || root.nodeName.toLowerCase() !== 'svg' || doc.querySelector('parsererror')) throw new Error('The AI did not return a drawing. Try again.');
   const allowed = new Set(['svg', 'g', 'path', 'circle', 'ellipse', 'line', 'polyline', 'polygon', 'rect']);
   const attrs = new Set(['d', 'cx', 'cy', 'r', 'rx', 'ry', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'width', 'height', 'points', 'transform', 'fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'fill-rule', 'viewBox']);
+  if (gradients) {
+    for (const t of ['defs', 'lineargradient', 'radialgradient', 'stop']) allowed.add(t);
+    for (const a of ['id', 'offset', 'stop-color', 'stop-opacity', 'gradientUnits', 'gradientTransform', 'fx', 'fy', 'fr', 'opacity', 'fill-opacity', 'spreadMethod']) attrs.add(a);
+  }
   const walk = (el: Element) => {
     for (const c of Array.from(el.children)) {
       if (!allowed.has(c.nodeName.toLowerCase())) c.remove();
       else walk(c);
     }
-    for (const a of Array.from(el.attributes)) if (!attrs.has(a.name)) el.removeAttribute(a.name);
+    for (const a of Array.from(el.attributes)) {
+      // only local gradient references survive, never outside links
+      if (!attrs.has(a.name) || (/url\(/i.test(a.value) && !/^url\(#[\w-]+\)$/.test(a.value.trim()))) el.removeAttribute(a.name);
+    }
   };
   walk(root);
   root.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
@@ -200,6 +208,11 @@ export async function cleanUp(g: Gray): Promise<Cleaned> {
   const img = grayToJpeg(g);
   const out = await ask(img.data, CLEAN_PROMPT(img.w, img.h), cleanSchema);
   const svg = sanitizeSvg(String(out.svg || ''), img.w, img.h);
+  return { gray: await rasterize(svg, g.w, g.h, '#fff'), svg, note: String(out.note || '').slice(0, 300) };
+}
+
+async function rasterize(svg: string, W: number, H: number, bg: string): Promise<Gray> {
+  const g = { w: W, h: H };
   const url = URL.createObjectURL(new Blob([svg], { type: 'image/svg+xml' }));
   try {
     const im = new Image();
@@ -209,14 +222,37 @@ export async function cleanUp(g: Gray): Promise<Cleaned> {
     c.width = g.w;
     c.height = g.h;
     const ctx = c.getContext('2d')!;
-    ctx.fillStyle = '#fff';
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, g.w, g.h);
     ctx.drawImage(im, 0, 0, g.w, g.h);
     const px = ctx.getImageData(0, 0, g.w, g.h).data;
     const d = new Float32Array(g.w * g.h);
     for (let i = 0; i < d.length; i++) d[i] = px[i * 4] / 255;
-    return { gray: { w: g.w, h: g.h, d }, svg, note: String(out.note || '').slice(0, 300) };
+    return { w: g.w, h: g.h, d };
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+// ---- AI shading: Gemini paints a grey-scale height map as SVG gradients (text out, free tier) ----
+const SHADE_PROMPT = (w: number, h: number) => `This is a line drawing that will become a cast metal bas-relief (like a coin or medallion).
+Paint its HEIGHT MAP as an SVG: brightness = how far the surface puffs out toward the viewer.
+Rules:
+- Use exactly viewBox="0 0 ${w} ${h}" and keep every shape exactly where it is in the drawing (trace the outlines you see).
+- First a full-size background <rect width="${w}" height="${h}" fill="#000"/>.
+- Fill each drawn shape with grey-scale radial or linear gradients (defined in <defs>) that follow its 3D form: lightest where the form bulges most (e.g. the middle of a round belly, the ridge of a nose, the centre of a leaf), darker toward its edges where it meets what is behind it.
+- Things in front are brighter overall than things behind them. A plain flat border or rim stays a mid-dark flat grey.
+- Smooth, sculptural, gentle transitions. Greys only (#000 to #fff). No outlines or strokes, no text, no images, no filters, no scripts.
+Answer in JSON: {"svg": "<svg ...>...</svg>", "note": "one short sentence on how you shaped it"}.`;
+
+export interface Shaded {
+  height: Gray; // 0..1, same size as the input; 1 = highest
+  note: string;
+}
+
+export async function aiShade(g: Gray): Promise<Shaded> {
+  const img = grayToJpeg(g);
+  const out = await ask(img.data, SHADE_PROMPT(img.w, img.h), cleanSchema);
+  const svg = sanitizeSvg(String(out.svg || ''), img.w, img.h, true);
+  return { height: await rasterize(svg, g.w, g.h, '#000'), note: String(out.note || '').slice(0, 300) };
 }

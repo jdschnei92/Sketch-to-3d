@@ -27,6 +27,7 @@ export interface ReliefParams {
   depthMM?: number; // how much the depth map adds at its highest
   edge?: 'square' | 'round' | 'full' | 'chamfer'; // outer edge profile (domed style)
   finishMM?: number; // final smoothing radius over the whole surface (domed style)
+  edgeMM?: number; // round-over / chamfer size on the outer edge
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -139,6 +140,28 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
         body = t(body.subtract(cut));
         if (p.doubleSided) body = t(body.subtract(t(cut.mirror([0, 0, 1]))));
       }
+    }
+  }
+
+  // outer round-over for the flat style: trim the body with a rounded envelope
+  {
+    const floor = Math.min(zTop * 0.5, p.doubleSided ? p.minMetalMM / 2 : p.minMetalMM);
+    const { r, drop } = edgeProfile(p, zTop, floor);
+    if (r > 0.05) {
+      const n = d.w * d.h;
+      const ze = new Float32Array(n).fill(zTop + 60);
+      for (let i = 0; i < n; i++) {
+        const dd = d.distOuter[i] * mmPerPx;
+        if (dd < r) ze[i] = Math.max(floor, zTop - drop(dd));
+      }
+      const pad = 3;
+      const dPad = { ...d, bbox: { x0: Math.max(0, d.bbox.x0 - pad), y0: Math.max(0, d.bbox.y0 - pad), x1: Math.min(d.w, d.bbox.x1 + pad), y1: Math.min(d.h, d.bbox.y1 + pad) } };
+      const longest = Math.max(d.bbox.x1 - d.bbox.x0, d.bbox.y1 - d.bbox.y0);
+      const step = Math.max(1, Math.round(Math.max(0.12 / mmPerPx, longest / 420)));
+      let env = t(heightBlock(ze, dPad as Design, mmPerPx, cx, cy, step));
+      env = p.doubleSided ? t(Manifold.union(env, t(env.mirror([0, 0, 1])))) : t(env.translate([0, 0, -1]));
+      // the envelope only needs to bite near the rim: keep everything further in as it was
+      body = t(body.intersect(env));
     }
   }
 
@@ -295,19 +318,27 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
     for (let i = 0; i < n; i++) if (d.solid.d[i] && m[i] > 1e-4) z[i] = zm[i] / m[i];
   }
   // outer edge profile: soften the rim where the face meets the side
-  const edge = p.edge || 'square';
-  if (edge !== 'square') {
+  {
     const floor = Math.min(zTop * 0.5, p.doubleSided ? minMetal / 2 : minMetal);
-    const r = edge === 'full' ? Math.max(0.2, zTop) : edge === 'chamfer' ? Math.min(0.8, zTop * 0.6) : Math.min(0.6, zTop * 0.5);
-    for (let i = 0; i < n; i++) {
-      if (!d.solid.d[i]) continue;
-      const dd = d.distOuter[i] * mmPerPx;
-      if (dd >= r) continue;
-      const drop = edge === 'chamfer' ? r - dd : r - Math.sqrt(Math.max(0, r * r - (r - dd) * (r - dd)));
-      z[i] = Math.max(Math.min(z[i], floor + 0.05), z[i] - drop);
-    }
+    const { r, drop } = edgeProfile(p, zTop, floor);
+    if (r > 0)
+      for (let i = 0; i < n; i++) {
+        if (!d.solid.d[i]) continue;
+        const dd = d.distOuter[i] * mmPerPx;
+        if (dd >= r) continue;
+        z[i] = Math.max(Math.min(z[i], floor + 0.05), z[i] - drop(dd));
+      }
   }
   return { z, depth, clamped };
+}
+
+/** Size of the outer round-over and how far a point at distance dd from the edge drops. */
+function edgeProfile(p: ReliefParams, zTop: number, floor: number) {
+  const kind = p.edge || 'square';
+  const room = Math.max(0, zTop - floor);
+  const r = kind === 'square' ? 0 : kind === 'full' ? zTop : Math.min(room, Math.max(0, p.edgeMM ?? 0.6));
+  const drop = (dd: number) => (dd >= r ? 0 : kind === 'chamfer' ? r - dd : r - Math.sqrt(Math.max(0, r * r - (r - dd) * (r - dd))));
+  return { r, drop };
 }
 
 /** Box blur in place, sliding window (cost does not grow with r). */

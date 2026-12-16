@@ -87,6 +87,7 @@
       </div>
       <button class="btn wide" id="btnSuggest" hidden>✨ AI suggest (Gemini)</button>
       <button class="btn wide" id="btnClean" hidden>✨ Clean up drawing (AI)</button>
+      <button class="btn wide" id="btnShade" hidden>✨ AI shading (3D shape)</button>
       <button class="btn wide" id="btnUnclean" hidden>Back to my original drawing</button>
       <p class="note" id="aiDesc" hidden></p>
       <button class="btn primary big wide" id="btnToRelief">Next: see it in 3D</button>
@@ -156,9 +157,20 @@
         <label for="bulge">Bulge <output id="bulgeOut"></output></label>
         <input id="bulge" type="range" min="0" max="8" step="0.1">
       </div>
+      <div class="ctl">
+        <label for="edgeR">Round-over (outer edge) <output id="edgeROut"></output></label>
+        <input id="edgeR" type="range" min="0" max="3" step="0.05">
+      </div>
       <div class="ctl" id="finishCtl">
         <label for="finish">Smooth finish <output id="finishOut"></output></label>
         <input id="finish" type="range" min="0" max="3" step="0.05">
+      </div>
+      <div id="aiShadeBox" hidden>
+        <label class="toggle"><input type="checkbox" id="aiShadeOn" checked> <span>AI shading from Gemini</span></label>
+        <div class="ctl">
+          <label for="aiShadeAmt">AI shading height <output id="aiShadeOut"></output></label>
+          <input id="aiShadeAmt" type="range" min="0" max="8" step="0.1">
+        </div>
       </div>
       <label class="toggle"><input type="checkbox" id="aiOn"> <span>AI depth (free, runs on this phone)</span></label>
       <div class="ctl" id="aiCtl" hidden>
@@ -188,9 +200,8 @@
           <button data-k="cut" class="on">Lines cut in</button>
           <button data-k="raised">Lines raised</button>
         </div>
-        <span class="lbl" id="edgeLbl">Outer edge (domed style)</span>
+        <span class="lbl" id="edgeLbl">Outer edge shape</span>
         <div class="seg" id="edge">
-          <button data-e="square">Square</button>
           <button data-e="round">Rounded</button>
           <button data-e="full">Fully round</button>
           <button data-e="chamfer">Chamfer</button>
@@ -305,15 +316,15 @@
 
 <dialog id="cleanDlg">
   <form method="dialog" class="sheet">
-    <h2>Cleaned-up drawing</h2>
+    <h2 id="cleanTitle">Cleaned-up drawing</h2>
     <div class="cmp">
       <figure><canvas id="cleanBefore"></canvas><figcaption>Yours</figcaption></figure>
-      <figure><canvas id="cleanAfter"></canvas><figcaption>Cleaned up</figcaption></figure>
+      <figure><canvas id="cleanAfter"></canvas><figcaption id="cleanCap">Cleaned up</figcaption></figure>
     </div>
     <p class="note" id="cleanNote"></p>
     <div class="row">
       <button class="btn" value="keep">Keep mine</button>
-      <button class="btn primary" value="use">Use cleaned</button>
+      <button class="btn primary" value="use" id="cleanUse">Use cleaned</button>
     </div>
   </form>
 </dialog>

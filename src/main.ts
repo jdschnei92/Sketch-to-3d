@@ -8,7 +8,7 @@ import { to3MF, toOBJ, toSTL } from './export';
 import { Preview } from './preview';
 import { sampleCanvas } from './sample';
 import { aiDepth } from './ai';
-import { cleanUp, getKey, getModel, setKey, setModel, suggest } from './gemini';
+import { aiShade, cleanUp, getKey, getModel, setKey, setModel, suggest } from './gemini';
 
 declare const __APP_VERSION__: string;
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -29,6 +29,9 @@ interface Settings {
   aiOn: boolean;
   edge: 'square' | 'round' | 'full' | 'chamfer';
   finishMM: number;
+  edgeMM: number;
+  aiShadeOn: boolean;
+  aiShadeMM: number;
   aiMM: number;
   shadeMM: number;
   raised: boolean;
@@ -41,7 +44,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, aiMM: 2, shadeMM: 0, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'dome', bulgeMM: 2.5, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -58,7 +61,9 @@ const save = () => {
 let photo: ImageData | null = null;
 let corners: Pt[] = [];
 let flat: Gray | null = null;
-let origFlat: Gray | null = null; // the photo's own drawing while a cleaned-up version is in use
+let origFlat: Gray | null = null;
+let shadeMap: Float32Array | null = null; // Gemini height map (0..1) for the current drawing
+let shadeFor: Gray | null = null; // the photo's own drawing while a cleaned-up version is in use
 let design: Design | null = null;
 const dp: DesignParams = {
   fillMode: 'raised', threshold: 0.6, gapFill: 5, speck: 60, lineBoost: 0, rimPx: 6, smoothPx: 4, snap: true, autoFill: true,
@@ -701,7 +706,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edge, finishMM: S.finishMM, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edgeMM > 0 || S.edge === 'full' ? (S.edge === 'square' ? 'round' : S.edge) : 'square', edgeMM: S.edgeMM, finishMM: S.finishMM, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -773,7 +778,20 @@ function syncReliefInputs() {
   $('raisedHCtl').hidden = S.style === 'dome';
   $('bgCtl').hidden = S.style !== 'dome';
   ($('bgBulge') as HTMLInputElement).value = String(S.bgBulgePct);
+  const es = $('edgeR') as HTMLInputElement;
+  if (S.units === 'in') Object.assign(es, { max: '0.12', step: '0.002' });
+  else Object.assign(es, { max: '3', step: '0.05' });
+  es.value = String(+toU(S.edgeMM).toFixed(3));
+  es.disabled = S.edge === 'full';
+  $('edgeROut').textContent = S.edge === 'full' ? 'fully round' : S.edgeMM > 0 ? fmtU(S.edgeMM) : 'square';
   $('finishCtl').hidden = S.style !== 'dome';
+  $('aiShadeBox').hidden = !(shadeMap && shadeFor === flat);
+  ($('aiShadeOn') as HTMLInputElement).checked = S.aiShadeOn;
+  const ss = $('aiShadeAmt') as HTMLInputElement;
+  if (S.units === 'in') Object.assign(ss, { max: '0.32', step: '0.005' });
+  else Object.assign(ss, { max: '8', step: '0.1' });
+  ss.value = String(+toU(S.aiShadeMM).toFixed(3));
+  $('aiShadeOut').textContent = fmtU(S.aiShadeMM);
   const fs = $('finish') as HTMLInputElement;
   if (S.units === 'in') Object.assign(fs, { max: '0.12', step: '0.002' });
   else Object.assign(fs, { max: '3', step: '0.05' });
@@ -842,13 +860,18 @@ function normalizeIn(m: Float32Array, solid: Uint8Array): Float32Array {
 function extraHeight(): Float32Array | null {
   if (!design || !flat || flat.w !== design.w || flat.h !== design.h) return null;
   const useAI = S.aiOn && aiMap && aiFor === flat && S.aiMM > 0;
-  if (!useAI && !(S.shadeMM > 0)) return null;
+  const useShade = S.aiShadeOn && shadeMap && shadeFor === flat && S.aiShadeMM > 0;
+  if (!useAI && !useShade && !(S.shadeMM > 0)) return null;
   const n = design.w * design.h;
   const out = new Float32Array(n);
   const r = Math.max(1, Math.round(Math.max(design.w, design.h) * 0.004));
   if (useAI) {
     const a = normalizeIn(boxBlur(aiMap!, design.w, design.h, r), design.solid.d);
     for (let i = 0; i < n; i++) out[i] += a[i] * S.aiMM;
+  }
+  if (useShade) {
+    const sm = boxBlur(shadeMap!, design.w, design.h, r * 2);
+    for (let i = 0; i < n; i++) out[i] += sm[i] * S.aiShadeMM;
   }
   if (S.shadeMM > 0) {
     // darker pencil shading rises; pen lines are blurred away into soft tone
@@ -884,6 +907,13 @@ $('aiOn').addEventListener('change', (e) => {
   S.aiOn = (e.target as HTMLInputElement).checked;
   changed();
   ensureAI();
+});
+$('edgeR').addEventListener('input', (e) => {
+  S.edgeMM = fromU(parseFloat((e.target as HTMLInputElement).value));
+  $('edgeROut').textContent = S.edgeMM > 0 ? fmtU(S.edgeMM) : 'square';
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
 });
 $('finish').addEventListener('input', (e) => {
   S.finishMM = fromU(parseFloat((e.target as HTMLInputElement).value));
@@ -1129,6 +1159,7 @@ $('gemModel').addEventListener('change', (e) => setModel((e.target as HTMLInputE
 function syncSuggest() {
   $('btnSuggest').hidden = !getKey();
   $('btnClean').hidden = !getKey();
+  $('btnShade').hidden = !getKey();
 }
 function grayToCanvas(g: Gray, c: HTMLCanvasElement) {
   const sc = Math.min(1, 600 / Math.max(g.w, g.h));
@@ -1163,6 +1194,9 @@ $('btnClean').addEventListener('click', async () => {
     const res = await cleanUp(src);
     grayToCanvas(src, $('cleanBefore') as HTMLCanvasElement);
     grayToCanvas(res.gray, $('cleanAfter') as HTMLCanvasElement);
+    $('cleanTitle').textContent = 'Cleaned-up drawing';
+    $('cleanCap').textContent = 'Cleaned up';
+    $('cleanUse').textContent = 'Use cleaned';
     $('cleanNote').textContent = res.note || '';
     const dlg = $('cleanDlg') as HTMLDialogElement;
     dlg.returnValue = '';
@@ -1181,6 +1215,50 @@ $('btnClean').addEventListener('click', async () => {
     b.disabled = false;
     b.textContent = '✨ Clean up drawing (AI)';
   }
+});
+$('btnShade').addEventListener('click', async () => {
+  if (!flat) return;
+  const b = $('btnShade') as HTMLButtonElement;
+  b.disabled = true;
+  b.textContent = 'Shading… (can take 20–60 s)';
+  try {
+    const src = flat; // the drawing in use: cleaned-up if you chose that, else yours
+    const res = await aiShade(src);
+    grayToCanvas(src, $('cleanBefore') as HTMLCanvasElement);
+    grayToCanvas(res.height, $('cleanAfter') as HTMLCanvasElement);
+    $('cleanTitle').textContent = 'AI shading (brighter = higher)';
+    $('cleanCap').textContent = 'Height map';
+    $('cleanUse').textContent = 'Use shading';
+    $('cleanNote').textContent = res.note || '';
+    const dlg = $('cleanDlg') as HTMLDialogElement;
+    dlg.returnValue = '';
+    dlg.showModal();
+    dlg.addEventListener('close', () => {
+      if (dlg.returnValue !== 'use' || flat !== src) return;
+      shadeMap = res.height.d;
+      shadeFor = src;
+      S.aiShadeOn = true;
+      changed();
+      toast('AI shading added. Adjust its height on the 3D step.');
+    }, { once: true });
+  } catch (e: any) {
+    console.error(e);
+    toast(`AI shading didn't work: ${e?.message || e}`, 5000);
+  } finally {
+    b.disabled = false;
+    b.textContent = '✨ AI shading (3D shape)';
+  }
+});
+$('aiShadeOn').addEventListener('change', (e) => {
+  S.aiShadeOn = (e.target as HTMLInputElement).checked;
+  changed();
+});
+$('aiShadeAmt').addEventListener('input', (e) => {
+  S.aiShadeMM = fromU(parseFloat((e.target as HTMLInputElement).value));
+  $('aiShadeOut').textContent = fmtU(S.aiShadeMM);
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
 });
 $('btnUnclean').addEventListener('click', () => {
   if (!origFlat) return;
