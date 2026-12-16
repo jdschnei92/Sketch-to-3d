@@ -1406,7 +1406,15 @@ if (S.units === 'in') {
 
 // offline install (only works on a normal web host, not inside a sandboxed frame)
 if ('serviceWorker' in navigator && location.protocol === 'https:' && window.top === window) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {}));
+  // a new version took over: reload once so it shows straight away
+  let reloaded = false;
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded) return;
+    reloaded = true;
+    location.reload();
+  });
 }
 // start loading the geometry engine early
 initGeom().catch((e) => console.warn('geometry engine', e));
