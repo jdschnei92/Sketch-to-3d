@@ -33,6 +33,7 @@ interface Settings {
   edge: 'square' | 'round' | 'full' | 'chamfer';
   finishMM: number;
   edgeMM: number;
+  holeEdges: boolean;
   aiShadeOn: boolean;
   aiShadeMM: number;
   aiMM: number;
@@ -47,7 +48,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'sculpt', bulgeMM: 2.5, squashPct: 50, foldsMM: 0.8, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'sculpt', bulgeMM: 2.5, squashPct: 50, foldsMM: 0.8, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, holeEdges: true, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -172,6 +173,20 @@ for (const id of ['inCamera', 'inGallery']) {
   });
 }
 $('btnSample').addEventListener('click', () => useImage(sampleCanvas()));
+// prompts for cleaning a drawing up in the free Gemini app before bringing it in
+const PROMPTS: Record<string, string> = {
+  btnCopyLines: 'Redraw this as black and white line art, coloring-book style: bold clean black outlines of even thickness, every shape closed, no shading, no grey, no texture, plain white background, one simple outer outline, nothing outside the outline. Keep my design and proportions the same.',
+  btnCopyClay: 'Turn this drawing into a photo of a matte white clay bas-relief sculpture seen straight on: soft light from the top left, no shiny highlights, plain white background, same outline and proportions as my drawing.',
+};
+for (const id of Object.keys(PROMPTS))
+  $(id).addEventListener('click', async () => {
+    try {
+      await navigator.clipboard.writeText(PROMPTS[id]);
+      toast('Prompt copied. Paste it into the Gemini app with your photo.');
+    } catch {
+      window.prompt('Copy this prompt:', PROMPTS[id]);
+    }
+  });
 
 // in-app camera: opens the rear camera directly (some phones send a file input's camera request to the gallery)
 let camStream: MediaStream | null = null;
@@ -713,7 +728,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edgeMM > 0 || S.edge === 'full' ? (S.edge === 'square' ? 'round' : S.edge) : 'square', edgeMM: S.edgeMM, finishMM: S.finishMM, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edgeMM > 0 || S.edge === 'full' ? (S.edge === 'square' ? 'round' : S.edge) : 'square', edgeMM: S.edgeMM, holeEdges: S.holeEdges, finishMM: S.finishMM, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -833,6 +848,7 @@ function syncReliefInputs() {
   else Object.assign(es, { max: '3', step: '0.05' });
   es.value = String(+toU(S.edgeMM).toFixed(3));
   es.disabled = S.edge === 'full';
+  ($('holeEdges') as HTMLInputElement).checked = S.holeEdges;
   $('edgeROut').textContent = S.edge === 'full' ? 'fully round' : S.edgeMM > 0 ? fmtU(S.edgeMM) : 'square';
   $('finishCtl').hidden = S.style === 'flat';
   $('aiShadeBox').hidden = !(shadeMap && shadeFor === flat);
@@ -964,6 +980,12 @@ $('aiOn').addEventListener('change', (e) => {
 $('edgeR').addEventListener('input', (e) => {
   S.edgeMM = fromU(parseFloat((e.target as HTMLInputElement).value));
   $('edgeROut').textContent = S.edgeMM > 0 ? fmtU(S.edgeMM) : 'square';
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
+});
+$('holeEdges').addEventListener('change', (e) => {
+  S.holeEdges = (e.target as HTMLInputElement).checked;
   save();
   solidDirty = true;
   rebuildSolidSoon();

@@ -37,6 +37,12 @@
         <label class="btn big"><input id="inGallery" type="file" accept="image/*" hidden>Choose from gallery</label>
         <button id="btnSample" class="btn ghost">Try a sample drawing</button>
       </div>
+      <details class="more" id="prepTip">
+        <summary>Busy or shaded drawing? Clean it up in the Gemini app first</summary>
+        <p class="note">Open the free Gemini app, attach your photo, paste one of these, then bring the picture it makes back here with <b>Choose from gallery</b>.</p>
+        <button class="btn wide" id="btnCopyLines">Copy prompt: clean line art</button>
+        <button class="btn wide" id="btnCopyClay">Copy prompt: sculpted clay look</button>
+      </details>
     </div>
     <ul class="tips">
       <li><b>Outline</b> becomes the shape of the piece. Small gaps get closed for you.</li>
@@ -173,6 +179,7 @@
         <label for="edgeR">Round-over (outer edge) <output id="edgeROut"></output></label>
         <input id="edgeR" type="range" min="0" max="3" step="0.05">
       </div>
+      <label class="toggle"><input type="checkbox" id="holeEdges" checked> <span>Round the edges of cut-through holes too</span></label>
       <div class="ctl" id="finishCtl">
         <label for="finish">Smooth finish <output id="finishOut"></output></label>
         <input id="finish" type="range" min="0" max="3" step="0.05">

@@ -30,6 +30,7 @@ export interface ReliefParams {
   edge?: 'square' | 'round' | 'full' | 'chamfer'; // outer edge profile (domed style)
   finishMM?: number; // final smoothing radius over the whole surface (domed style)
   edgeMM?: number; // round-over / chamfer size on the outer edge
+  holeEdges?: boolean; // give cut-through holes the same edge profile as the outside
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -155,7 +156,7 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
     if (r > 0.05) {
       const n = d.w * d.h;
       const ze = new Float32Array(n).fill(zTop + 60);
-      const de = smoothEdgeDist(d, mmPerPx);
+      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges);
       const inset = p.edge === 'full' ? mmPerPx * 0.9 : 0;
       for (let i = 0; i < n; i++) {
         const dd = Math.max(0, de[i] - inset);
@@ -334,7 +335,7 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
   {
     const { r, drop, floor } = edgeProfile(p, zTop, Math.min(zTop * 0.5, p.doubleSided ? minMetal / 2 : minMetal));
     if (r > 0) {
-      const de = smoothEdgeDist(d, mmPerPx);
+      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges);
       const full = p.edge === 'full';
       const inset = full ? mmPerPx * 0.9 : 0; // edge pixels sit about a pixel in from the true outline
       for (let i = 0; i < n; i++) {
@@ -362,9 +363,16 @@ function edgeProfile(p: ReliefParams, zTop: number, floor: number) {
 }
 
 /** Distance to the outer edge in mm, lightly smoothed so the rounded side has no pixel steps. */
-function smoothEdgeDist(d: Design, mmPerPx: number): Float32Array {
-  const a = new Float32Array(d.distOuter.length);
-  for (let i = 0; i < a.length; i++) a[i] = d.distOuter[i] * mmPerPx;
+function smoothEdgeDist(d: Design, mmPerPx: number, holes = false): Float32Array {
+  let src = d.distOuter;
+  if (holes) {
+    // distance to the nearest edge of any kind: the outside or a cut-through hole
+    const notSolid = new Uint8Array(d.w * d.h);
+    for (let i = 0; i < notSolid.length; i++) notSolid[i] = d.solid.d[i] ? 0 : 1;
+    src = edt(notSolid, d.w, d.h);
+  }
+  const a = new Float32Array(src.length);
+  for (let i = 0; i < a.length; i++) a[i] = src[i] * mmPerPx;
   boxBlurFast(a, d.w, d.h, 1);
   boxBlurFast(a, d.w, d.h, 1);
   return a;
