@@ -889,11 +889,15 @@ export function holeMargin(d: Design): number {
 // ---------- contours ----------
 
 /** Marching squares: closed loops (pixel coords, y down) around mask regions. */
-export function contours(m: Mask): Pt[][] {
+export function contours(m: Mask, field?: Float32Array): Pt[][] {
   const { w, h, d } = m;
   const W = w + 2,
     H = h + 2;
-  const at = (x: number, y: number) => (x < 1 || y < 1 || x > w || y > h ? 0 : d[(y - 1) * w + (x - 1)]);
+  // with a soft field (0..1), points sit where it crosses 0.5, so the outline follows smooth curves, not pixel steps
+  const fv = (x: number, y: number) => (x < 1 || y < 1 || x > w || y > h ? 0 : field![(y - 1) * w + (x - 1)]);
+  const at = field
+    ? (x: number, y: number) => (fv(x, y) >= 0.5 ? 1 : 0)
+    : (x: number, y: number) => (x < 1 || y < 1 || x > w || y > h ? 0 : d[(y - 1) * w + (x - 1)]);
   // edge points keyed by edge id; segments link edge -> edge
   const next = new Map<number, number>();
   const ptOf = (key: number): Pt => {
@@ -902,7 +906,17 @@ export function contours(m: Mask): Pt[][] {
     const x = k % (W + 1),
       y = Math.floor(k / (W + 1));
     // horizontal edge between (x,y)-(x+1,y) in grid-of-samples space
-    return horiz ? [x, y - 0.5] : [x - 0.5, y];
+    if (!field) return horiz ? [x, y - 0.5] : [x - 0.5, y];
+    // a horizontal key runs from sample (x,y) to (x+1,y), a vertical one from (x,y) to (x,y+1);
+    // points are reported half a sample up-left, like the pixel-edge points above
+    if (horiz) {
+      const a = fv(x, y), b = fv(x + 1, y);
+      const t = Math.abs(b - a) > 1e-6 ? Math.max(0, Math.min(1, (0.5 - a) / (b - a))) : 0.5;
+      return [x + t - 0.5, y - 0.5];
+    }
+    const a = fv(x, y), b = fv(x, y + 1);
+    const t = Math.abs(b - a) > 1e-6 ? Math.max(0, Math.min(1, (0.5 - a) / (b - a))) : 0.5;
+    return [x - 0.5, y + t - 0.5];
   };
   const hk = (x: number, y: number) => (y * (W + 1) + x) * 2; // edge from sample (x,y) to (x+1,y)
   const vk = (x: number, y: number) => (y * (W + 1) + x) * 2 + 1; // edge from sample (x,y) to (x,y+1)
@@ -1004,6 +1018,30 @@ export function loopArea(l: Pt[]): number {
 }
 
 /** Contours in mm, y up, origin at bbox centre. */
+function blurField(a: Float32Array, w: number, h: number, r: number): Float32Array {
+  const t = new Float32Array(a.length);
+  let s = new Float32Array(a);
+  for (let p = 0; p < 2; p++) {
+    for (let y = 0; y < h; y++) {
+      let acc = 0, c = 0;
+      for (let x = -r; x < w; x++) {
+        if (x + r < w) (acc += s[y * w + x + r]), c++;
+        if (x - r - 1 >= 0) (acc -= s[y * w + x - r - 1]), c--;
+        if (x >= 0) t[y * w + x] = acc / c;
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let acc = 0, c = 0;
+      for (let y = -r; y < h; y++) {
+        if (y + r < h) (acc += t[(y + r) * w + x]), c++;
+        if (y - r - 1 >= 0) (acc -= t[(y - r - 1) * w + x]), c--;
+        if (y >= 0) s[y * w + x] = acc / c;
+      }
+    }
+  }
+  return s;
+}
+
 /**
  * Pixel outlines turned into smooth curves, in pixel coordinates (pixel i's centre is at i).
  * The staircase is resampled evenly, then smoothed without shrinking (Taubin), so edges come out
@@ -1011,9 +1049,16 @@ export function loopArea(l: Pt[]): number {
  */
 export function smoothLoops(m: Mask, strength = 1): Pt[][] {
   const out: Pt[][] = [];
-  for (const raw of contours(m)) {
-    // contour points sit on pixel edges, one pixel off from the pixel index: shift to pixel-centre coordinates
-    let loop: Pt[] = raw.map(([x, y]) => [x - 1, y - 1] as Pt);
+  // trace where a softened copy of the mask crosses half-way: this already irons out the pixel steps
+  let field: Float32Array | undefined;
+  if (strength > 0) {
+    const f = new Float32Array(m.d.length);
+    for (let i = 0; i < f.length; i++) f[i] = m.d[i];
+    field = blurField(f, m.w, m.h, Math.max(1, Math.round(strength * 0.8)));
+  }
+  for (const raw of contours(m, field)) {
+    // contour points are reported half a pixel off the pixel index: shift to pixel-centre coordinates
+    let loop: Pt[] = raw.map(([x, y]) => [x - 0.5, y - 0.5] as Pt);
     // even spacing of about 1 px along the loop
     const per: number[] = [0];
     for (let i = 1; i <= loop.length; i++) {
@@ -1022,7 +1067,9 @@ export function smoothLoops(m: Mask, strength = 1): Pt[][] {
     }
     const len = per[per.length - 1];
     if (len < 6) continue;
-    const N = Math.max(8, Math.round(len));
+    // stronger smoothing also samples the outline more coarsely, which irons out small wiggles
+    const spacing = 1 + Math.max(0, strength - 1) * 0.5;
+    const N = Math.max(8, Math.round(len / spacing));
     const rs: Pt[] = [];
     let j = 0;
     for (let k = 0; k < N; k++) {
@@ -1034,7 +1081,7 @@ export function smoothLoops(m: Mask, strength = 1): Pt[][] {
     }
     loop = rs;
     // Taubin smoothing: shrink then grow, so curves smooth out without the shape getting smaller
-    const iters = Math.round(Math.max(0, Math.min(40, 10 * strength * Math.min(1, len / 60))));
+    const iters = Math.round(Math.max(0, Math.min(80, 10 * strength * Math.min(1, len / (60 * spacing)))));
     const n = loop.length;
     let x = Float64Array.from(loop, (q) => q[0]), y = Float64Array.from(loop, (q) => q[1]);
     let nx = new Float64Array(n), ny = new Float64Array(n);
@@ -1053,9 +1100,9 @@ export function smoothLoops(m: Mask, strength = 1): Pt[][] {
   return out;
 }
 
-export function maskToPolygons(m: Mask, mmPerPx: number, cx: number, cy: number, tolPx = 0.6, loops?: Pt[][]): Pt[][] {
+export function maskToPolygons(m: Mask, mmPerPx: number, cx: number, cy: number, tolPx = 0.6, strength = 1): Pt[][] {
   const out: Pt[][] = [];
-  for (const loop of loops ?? smoothLoops(m)) {
+  for (const loop of smoothLoops(m, strength)) {
     const s = simplifyLoop(loop, tolPx);
     if (s.length < 3 || Math.abs(loopArea(s)) < 2) continue;
     out.push(s.map(([x, y]) => [(x - cx) * mmPerPx, (cy - y) * mmPerPx] as Pt));
