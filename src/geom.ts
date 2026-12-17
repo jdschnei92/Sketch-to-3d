@@ -30,7 +30,8 @@ export interface ReliefParams {
   edge?: 'square' | 'round' | 'full' | 'chamfer'; // outer edge profile (domed style)
   finishMM?: number; // final smoothing radius over the whole surface (domed style)
   edgeMM?: number; // round-over / chamfer size on the outer edge
-  holeEdges?: boolean; // give cut-through holes the same edge profile as the outside
+  holeEdges?: boolean;
+  edgeSmooth?: number; // how strongly outlines are smoothed into curves (1 = light) // give cut-through holes the same edge profile as the outside
   raised: boolean;
   doubleSided: boolean;
   draftDeg: number;
@@ -84,7 +85,7 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
   const cx = (d.bbox.x0 + d.bbox.x1) / 2,
     cy = (d.bbox.y0 + d.bbox.y1) / 2;
   const tol = Math.max(0.15, Math.min(0.5, 0.015 / mmPerPx)); // the curves are already smooth: keep them close
-  const S = t(CrossSection.evenOdd(maskToPolygons(d.solid, mmPerPx, cx, cy, tol) as Pt[][]));
+  const S = t(CrossSection.evenOdd(maskToPolygons(d.solid, mmPerPx, cx, cy, tol, p.edgeSmooth ?? 1) as Pt[][]));
   const linesPoly = maskToPolygons(d.lines, mmPerPx, cx, cy, Math.min(tol, 0.7));
   const draft = p.mode === 'cast' ? p.draftDeg : 0;
   const T = Math.max(0.4, p.thickMM);
@@ -112,7 +113,7 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
   // raised shapes stand up from the base
   const zRaise = zTop + Math.max(0, p.raisedMM);
   let R: CS | null = null;
-  const raisedPoly = maskToPolygons(d.raised, mmPerPx, cx, cy, tol);
+  const raisedPoly = maskToPolygons(d.raised, mmPerPx, cx, cy, tol, p.edgeSmooth ?? 1);
   if (raisedPoly.length && p.raisedMM > 0.01) {
     R = t(t(CrossSection.evenOdd(raisedPoly as Pt[][])).intersect(S));
     if (R.isEmpty()) R = null;
@@ -156,7 +157,7 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
     if (r > 0.05) {
       const n = d.w * d.h;
       const ze = new Float32Array(n).fill(zTop + 60);
-      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges, r);
+      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges, r, p.edgeSmooth ?? 1);
       const inset = 0;
       for (let i = 0; i < n; i++) {
         const dd = Math.max(0, de[i] - inset);
@@ -335,7 +336,7 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
   {
     const { r, drop, floor } = edgeProfile(p, zTop, Math.min(zTop * 0.5, p.doubleSided ? minMetal / 2 : minMetal));
     if (r > 0) {
-      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges, r);
+      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges, r, p.edgeSmooth ?? 1);
       const full = p.edge === 'full';
       const inset = 0;
       for (let i = 0; i < n; i++) {
@@ -364,12 +365,12 @@ function edgeProfile(p: ReliefParams, zTop: number, floor: number) {
 }
 
 /** Distance to the outer edge (and holes, if asked) in mm, measured to the smooth traced curves. */
-function smoothEdgeDist(d: Design, mmPerPx: number, holes = false, maxMM = 3): Float32Array {
+function smoothEdgeDist(d: Design, mmPerPx: number, holes = false, maxMM = 3, strength = 1): Float32Array {
   const m = holes ? d.solid : d.outer;
   const notIn = new Uint8Array(d.w * d.h);
   for (let i = 0; i < notIn.length; i++) notIn[i] = m.d[i] ? 0 : 1;
   const far = edt(notIn, d.w, d.h);
-  const a = loopDistance(smoothLoops(m), d.w, d.h, maxMM / mmPerPx + 2, far);
+  const a = loopDistance(smoothLoops(m, strength), d.w, d.h, maxMM / mmPerPx + 2, far);
   for (let i = 0; i < a.length; i++) a[i] *= mmPerPx;
   return a;
 }
@@ -474,7 +475,7 @@ function buildDomed(d: Design, p: ReliefParams): Built {
   const mmPerPx = p.widthMM / Math.max(1, bw);
   const cx = (d.bbox.x0 + d.bbox.x1) / 2, cy = (d.bbox.y0 + d.bbox.y1) / 2;
   const tol = Math.max(0.15, Math.min(0.5, 0.015 / mmPerPx)); // the curves are already smooth: keep them close
-  const S = t(CrossSection.evenOdd(maskToPolygons(d.solid, mmPerPx, cx, cy, tol) as Pt[][]));
+  const S = t(CrossSection.evenOdd(maskToPolygons(d.solid, mmPerPx, cx, cy, tol, p.edgeSmooth ?? 1) as Pt[][]));
   const draft = p.mode === 'cast' ? p.draftDeg : 0;
   const T = Math.max(0.4, p.thickMM);
   const zTop = p.doubleSided ? T / 2 : T;

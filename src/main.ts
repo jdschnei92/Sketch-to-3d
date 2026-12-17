@@ -34,6 +34,7 @@ interface Settings {
   finishMM: number;
   edgeMM: number;
   holeEdges: boolean;
+  edgeSmooth: number;
   aiShadeOn: boolean;
   aiShadeMM: number;
   aiMM: number;
@@ -48,7 +49,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'sculpt', bulgeMM: 2.5, squashPct: 50, foldsMM: 0.8, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, holeEdges: true, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'sculpt', bulgeMM: 2.5, squashPct: 50, foldsMM: 0.8, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, holeEdges: true, edgeSmooth: 2, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -728,7 +729,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edgeMM > 0 || S.edge === 'full' ? (S.edge === 'square' ? 'round' : S.edge) : 'square', edgeMM: S.edgeMM, holeEdges: S.holeEdges, finishMM: S.finishMM, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edgeMM > 0 || S.edge === 'full' ? (S.edge === 'square' ? 'round' : S.edge) : 'square', edgeMM: S.edgeMM, holeEdges: S.holeEdges, edgeSmooth: S.edgeSmooth, finishMM: S.finishMM, raised: S.raised,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -849,6 +850,8 @@ function syncReliefInputs() {
   es.value = String(+toU(S.edgeMM).toFixed(3));
   es.disabled = S.edge === 'full';
   ($('holeEdges') as HTMLInputElement).checked = S.holeEdges;
+  ($('edgeSmooth') as HTMLInputElement).value = String(S.edgeSmooth);
+  $('edgeSmoothOut').textContent = smoothLabel(S.edgeSmooth);
   $('edgeROut').textContent = S.edge === 'full' ? 'fully round' : S.edgeMM > 0 ? fmtU(S.edgeMM) : 'square';
   $('finishCtl').hidden = S.style === 'flat';
   $('aiShadeBox').hidden = !(shadeMap && shadeFor === flat);
@@ -980,6 +983,14 @@ $('aiOn').addEventListener('change', (e) => {
 $('edgeR').addEventListener('input', (e) => {
   S.edgeMM = fromU(parseFloat((e.target as HTMLInputElement).value));
   $('edgeROut').textContent = S.edgeMM > 0 ? fmtU(S.edgeMM) : 'square';
+  save();
+  solidDirty = true;
+  rebuildSolidSoon();
+});
+function smoothLabel(v: number) { return v <= 0 ? 'off' : v < 1.5 ? 'light' : v < 3 ? 'medium' : 'strong'; }
+$('edgeSmooth').addEventListener('input', (e) => {
+  S.edgeSmooth = parseFloat((e.target as HTMLInputElement).value);
+  $('edgeSmoothOut').textContent = smoothLabel(S.edgeSmooth);
   save();
   solidDirty = true;
   rebuildSolidSoon();
