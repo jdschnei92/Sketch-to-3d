@@ -2,7 +2,7 @@
 import Module from 'manifold-3d';
 import wasmUrl from 'manifold-3d/manifold.wasm?url';
 import type { CrossSection as CS, Manifold as M } from 'manifold-3d';
-import { components, Design, edt, Mask, maskToPolygons, Pt } from './image';
+import { components, Design, edt, loopDistance, Mask, maskToPolygons, Pt, smoothLoops } from './image';
 
 type Wasm = Awaited<ReturnType<typeof Module>>;
 let wasm: Wasm | null = null;
@@ -83,7 +83,7 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
   const mmPerPx = p.widthMM / Math.max(1, bw);
   const cx = (d.bbox.x0 + d.bbox.x1) / 2,
     cy = (d.bbox.y0 + d.bbox.y1) / 2;
-  const tol = Math.max(0.5, Math.min(1.2, 0.05 / mmPerPx));
+  const tol = Math.max(0.15, Math.min(0.5, 0.015 / mmPerPx)); // the curves are already smooth: keep them close
   const S = t(CrossSection.evenOdd(maskToPolygons(d.solid, mmPerPx, cx, cy, tol) as Pt[][]));
   const linesPoly = maskToPolygons(d.lines, mmPerPx, cx, cy, Math.min(tol, 0.7));
   const draft = p.mode === 'cast' ? p.draftDeg : 0;
@@ -156,8 +156,8 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
     if (r > 0.05) {
       const n = d.w * d.h;
       const ze = new Float32Array(n).fill(zTop + 60);
-      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges);
-      const inset = p.edge === 'full' ? mmPerPx * 0.9 : 0;
+      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges, r);
+      const inset = 0;
       for (let i = 0; i < n; i++) {
         const dd = Math.max(0, de[i] - inset);
         if (dd < r) ze[i] = Math.max(floor, zRef - drop(dd));
@@ -335,12 +335,13 @@ export function heightMap(d: Design, p: ReliefParams, mmPerPx: number, zTop: num
   {
     const { r, drop, floor } = edgeProfile(p, zTop, Math.min(zTop * 0.5, p.doubleSided ? minMetal / 2 : minMetal));
     if (r > 0) {
-      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges);
+      const de = smoothEdgeDist(d, mmPerPx, !!p.holeEdges, r);
       const full = p.edge === 'full';
-      const inset = full ? mmPerPx * 0.9 : 0; // edge pixels sit about a pixel in from the true outline
+      const inset = 0;
       for (let i = 0; i < n; i++) {
         if (!d.solid.d[i]) {
-          if (full) z[i] = floor; // so the surface meets the outline at the seam, not at full height
+          // just outside the pixels but maybe inside the smooth curve: match the edge height there
+          z[i] = full ? floor : Math.max(floor, Math.min(z[i], zTop - drop(0)));
           continue;
         }
         const dd = Math.max(0, de[i] - inset);
@@ -362,19 +363,14 @@ function edgeProfile(p: ReliefParams, zTop: number, floor: number) {
   return { r, drop, floor: kind === 'full' ? 0.02 : floor };
 }
 
-/** Distance to the outer edge in mm, lightly smoothed so the rounded side has no pixel steps. */
-function smoothEdgeDist(d: Design, mmPerPx: number, holes = false): Float32Array {
-  let src = d.distOuter;
-  if (holes) {
-    // distance to the nearest edge of any kind: the outside or a cut-through hole
-    const notSolid = new Uint8Array(d.w * d.h);
-    for (let i = 0; i < notSolid.length; i++) notSolid[i] = d.solid.d[i] ? 0 : 1;
-    src = edt(notSolid, d.w, d.h);
-  }
-  const a = new Float32Array(src.length);
-  for (let i = 0; i < a.length; i++) a[i] = src[i] * mmPerPx;
-  boxBlurFast(a, d.w, d.h, 1);
-  boxBlurFast(a, d.w, d.h, 1);
+/** Distance to the outer edge (and holes, if asked) in mm, measured to the smooth traced curves. */
+function smoothEdgeDist(d: Design, mmPerPx: number, holes = false, maxMM = 3): Float32Array {
+  const m = holes ? d.solid : d.outer;
+  const notIn = new Uint8Array(d.w * d.h);
+  for (let i = 0; i < notIn.length; i++) notIn[i] = m.d[i] ? 0 : 1;
+  const far = edt(notIn, d.w, d.h);
+  const a = loopDistance(smoothLoops(m), d.w, d.h, maxMM / mmPerPx + 2, far);
+  for (let i = 0; i < a.length; i++) a[i] *= mmPerPx;
   return a;
 }
 
@@ -431,7 +427,7 @@ function heightBlock(z: Float32Array, d: Design, mmPerPx: number, cx: number, cy
   const ny = Math.ceil((Math.min(d.h - 1, y1 + step) - gy0) / step) + 1;
   const sample = (px: number, py: number) => {
     // max over the cell so thin peaks are kept; grooves use min so they are kept too
-    const X = Math.min(d.w - 1, Math.round(px)), Y = Math.min(d.h - 1, Math.round(py));
+    const X = Math.min(d.w - 1, Math.max(0, Math.round(px))), Y = Math.min(d.h - 1, Math.max(0, Math.round(py)));
     return Math.max(0.05, z[Y * d.w + X]);
   };
   const nTop = nx * ny;
@@ -477,7 +473,7 @@ function buildDomed(d: Design, p: ReliefParams): Built {
   const bw = d.bbox.x1 - d.bbox.x0;
   const mmPerPx = p.widthMM / Math.max(1, bw);
   const cx = (d.bbox.x0 + d.bbox.x1) / 2, cy = (d.bbox.y0 + d.bbox.y1) / 2;
-  const tol = Math.max(0.5, Math.min(1.2, 0.05 / mmPerPx));
+  const tol = Math.max(0.15, Math.min(0.5, 0.015 / mmPerPx)); // the curves are already smooth: keep them close
   const S = t(CrossSection.evenOdd(maskToPolygons(d.solid, mmPerPx, cx, cy, tol) as Pt[][]));
   const draft = p.mode === 'cast' ? p.draftDeg : 0;
   const T = Math.max(0.4, p.thickMM);

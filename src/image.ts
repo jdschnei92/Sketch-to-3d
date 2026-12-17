@@ -1004,12 +1004,90 @@ export function loopArea(l: Pt[]): number {
 }
 
 /** Contours in mm, y up, origin at bbox centre. */
-export function maskToPolygons(m: Mask, mmPerPx: number, cx: number, cy: number, tolPx = 0.6): Pt[][] {
+/**
+ * Pixel outlines turned into smooth curves, in pixel coordinates (pixel i's centre is at i).
+ * The staircase is resampled evenly, then smoothed without shrinking (Taubin), so edges come out
+ * like a vector drawing instead of following the pixel grid.
+ */
+export function smoothLoops(m: Mask, strength = 1): Pt[][] {
   const out: Pt[][] = [];
-  for (const loop of contours(m)) {
+  for (const raw of contours(m)) {
+    // contour points sit on pixel edges, one pixel off from the pixel index: shift to pixel-centre coordinates
+    let loop: Pt[] = raw.map(([x, y]) => [x - 1, y - 1] as Pt);
+    // even spacing of about 1 px along the loop
+    const per: number[] = [0];
+    for (let i = 1; i <= loop.length; i++) {
+      const a = loop[i - 1], b = loop[i % loop.length];
+      per.push(per[i - 1] + Math.hypot(b[0] - a[0], b[1] - a[1]));
+    }
+    const len = per[per.length - 1];
+    if (len < 6) continue;
+    const N = Math.max(8, Math.round(len));
+    const rs: Pt[] = [];
+    let j = 0;
+    for (let k = 0; k < N; k++) {
+      const t = (k / N) * len;
+      while (per[j + 1] < t) j++;
+      const a = loop[j], b = loop[(j + 1) % loop.length];
+      const f = (t - per[j]) / Math.max(1e-9, per[j + 1] - per[j]);
+      rs.push([a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]);
+    }
+    loop = rs;
+    // Taubin smoothing: shrink then grow, so curves smooth out without the shape getting smaller
+    const iters = Math.round(Math.max(0, Math.min(40, 10 * strength * Math.min(1, len / 60))));
+    const n = loop.length;
+    let x = Float64Array.from(loop, (q) => q[0]), y = Float64Array.from(loop, (q) => q[1]);
+    let nx = new Float64Array(n), ny = new Float64Array(n);
+    for (let it = 0; it < iters * 2; it++) {
+      const k = it % 2 === 0 ? 0.5 : -0.53;
+      for (let i = 0; i < n; i++) {
+        const a = (i + n - 1) % n, b = (i + 1) % n;
+        nx[i] = x[i] + k * ((x[a] + x[b]) / 2 - x[i]);
+        ny[i] = y[i] + k * ((y[a] + y[b]) / 2 - y[i]);
+      }
+      [x, nx] = [nx, x];
+      [y, ny] = [ny, y];
+    }
+    out.push(Array.from(x, (v, i) => [v, y[i]] as Pt));
+  }
+  return out;
+}
+
+export function maskToPolygons(m: Mask, mmPerPx: number, cx: number, cy: number, tolPx = 0.6, loops?: Pt[][]): Pt[][] {
+  const out: Pt[][] = [];
+  for (const loop of loops ?? smoothLoops(m)) {
     const s = simplifyLoop(loop, tolPx);
     if (s.length < 3 || Math.abs(loopArea(s)) < 2) continue;
     out.push(s.map(([x, y]) => [(x - cx) * mmPerPx, (cy - y) * mmPerPx] as Pt));
   }
+  return out;
+}
+
+/**
+ * Distance (px) from each pixel centre to the nearest of the given curves, exact within maxPx;
+ * further away it falls back to the pixel distance in `far`.
+ */
+export function loopDistance(loops: Pt[][], w: number, h: number, maxPx: number, far: Float32Array): Float32Array {
+  const out = new Float32Array(far);
+  const R = Math.ceil(maxPx + 1.5);
+  for (let i = 0; i < out.length; i++) if (out[i] <= R + 2) out[i] = R + 2;
+  for (const l of loops) {
+    for (let k = 0; k < l.length; k++) {
+      const [ax, ay] = l[k], [bx, by] = l[(k + 1) % l.length];
+      const dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy || 1e-12;
+      const x0 = Math.max(0, Math.floor(Math.min(ax, bx) - R)), x1 = Math.min(w - 1, Math.ceil(Math.max(ax, bx) + R));
+      const y0 = Math.max(0, Math.floor(Math.min(ay, by) - R)), y1 = Math.min(h - 1, Math.ceil(Math.max(ay, by) + R));
+      for (let y = y0; y <= y1; y++)
+        for (let x = x0; x <= x1; x++) {
+          const t = Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / L2));
+          const ex = x - ax - t * dx, ey = y - ay - t * dy;
+          const d = Math.sqrt(ex * ex + ey * ey);
+          const i = y * w + x;
+          if (d < out[i]) out[i] = d;
+        }
+    }
+  }
+  // pixels the curves never came near keep their own distance
+  for (let i = 0; i < out.length; i++) if (out[i] >= R + 2) out[i] = Math.max(far[i], R + 2);
   return out;
 }
