@@ -40,6 +40,10 @@ interface Settings {
   aiMM: number;
   shadeMM: number;
   raised: boolean;
+  backing: 'outline' | 'plate';
+  plateMM: number;
+  plateMarginMM: number;
+  plateCornerMM: number;
   doubleSided: boolean;
   draftDeg: number;
   shrinkPct: number;
@@ -49,7 +53,7 @@ interface Settings {
   piece: 'whole' | 'halves';
 }
 const DEFAULTS: Settings = {
-  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'sculpt', bulgeMM: 2.5, squashPct: 50, foldsMM: 0.8, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, holeEdges: true, edgeSmooth: 2, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false,
+  units: 'mm', bed: [180, 180, 180], mode: 'cast', widthMM: 60, thickMM: 4, depthMM: 1, raisedMM: 1, style: 'sculpt', bulgeMM: 2.5, squashPct: 50, foldsMM: 0.8, bgBulgePct: 60, aiOn: false, edge: 'round', finishMM: 0.6, edgeMM: 0.6, holeEdges: true, edgeSmooth: 2, aiShadeOn: true, aiShadeMM: 2, aiMM: 2, shadeMM: 0, raised: false, backing: 'outline', plateMM: 2, plateMarginMM: 5, plateCornerMM: 2,
   doubleSided: true, draftDeg: 3, shrinkPct: 0, minMetalMM: 1.3, minLineMM: 0.8, fmt: 'stl', piece: 'whole',
 };
 const KEY = 'sketch-to-cast:v1';
@@ -729,7 +733,7 @@ let queued = false;
 
 function reliefParams(): ReliefParams {
   return {
-    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edgeMM > 0 || S.edge === 'full' ? (S.edge === 'square' ? 'round' : S.edge) : 'square', edgeMM: S.edgeMM, holeEdges: S.holeEdges, edgeSmooth: S.edgeSmooth, finishMM: S.finishMM, raised: S.raised,
+    mode: S.mode, widthMM: S.widthMM, thickMM: S.thickMM, lineDepthMM: S.depthMM, raisedMM: S.raisedMM, style: S.style, bulgeMM: S.bulgeMM, bgBulge: S.bgBulgePct / 100, depthMap: extraHeight(), depthMM: 1, edge: S.edgeMM > 0 || S.edge === 'full' ? (S.edge === 'square' ? 'round' : S.edge) : 'square', edgeMM: S.edgeMM, holeEdges: S.holeEdges, edgeSmooth: S.edgeSmooth, finishMM: S.finishMM, raised: S.raised, backing: S.backing, plateMM: S.plateMM, plateMarginMM: S.plateMarginMM, plateCornerMM: S.plateCornerMM,
     doubleSided: S.doubleSided, draftDeg: S.draftDeg, shrinkPct: S.mode === 'cast' ? S.shrinkPct : 0,
     minMetalMM: S.minMetalMM,
   };
@@ -826,6 +830,11 @@ function syncReliefInputs() {
   segSet('mode', 'm', S.mode);
   segSet('style', 's', S.style);
   segSet('edge', 'e', S.edge);
+  segSet('backing', 'b', S.backing);
+  $('plateBox').hidden = S.backing !== 'plate';
+  setNum('plateT', S.plateMM);
+  setNum('plateM', S.plateMarginMM);
+  setNum('plateC', S.plateCornerMM);
   const bv = S.style !== 'flat' ? S.bulgeMM : S.raisedMM;
   const bs = $('bulge') as HTMLInputElement;
   if (S.units === 'in') Object.assign(bs, { max: '0.32', step: '0.005' });
@@ -1044,6 +1053,17 @@ $('edge').addEventListener('click', (e) => {
   S.edge = b.dataset.e as any;
   changed();
 });
+$('backing').addEventListener('click', (e) => {
+  const b = (e.target as HTMLElement).closest('button');
+  if (!b?.dataset.b || b.dataset.b === S.backing) return;
+  S.backing = b.dataset.b as any;
+  // a plate is normally a plaque with a flat back (still switchable under Advanced)
+  if (S.backing === 'plate') (S.doubleSided = false), (S.piece = 'whole');
+  changed();
+});
+onNum('plateT', (mm) => (S.plateMM = Math.max(0.4, mm)));
+onNum('plateM', (mm) => (S.plateMarginMM = Math.max(0, mm)));
+onNum('plateC', (mm) => (S.plateCornerMM = Math.max(0, mm)));
 $('style').addEventListener('click', (e) => {
   const b = (e.target as HTMLElement).closest('button');
   if (!b?.dataset.s) return;
@@ -1155,7 +1175,7 @@ function renderFacts() {
     }
   }
   const hm = holeMargin(design);
-  if (hm >= 0 && hm * m * (1 + (S.mode === 'cast' ? S.shrinkPct / 100 : 0)) < (S.mode === 'cast' ? 1.5 : 1.0))
+  if (S.backing !== 'plate' && hm >= 0 && hm * m * (1 + (S.mode === 'cast' ? S.shrinkPct / 100 : 0)) < (S.mode === 'cast' ? 1.5 : 1.0))
     w.push(`A hole is only ${fmtU(hm * m)} from the edge. Leave at least ${fmtU(S.mode === 'cast' ? 1.5 : 1.0)} of metal around holes.`);
   let ex = { x: b.sizeX, y: b.sizeY, z: b.sizeZ };
   if (S.doubleSided && S.piece === 'halves') {
