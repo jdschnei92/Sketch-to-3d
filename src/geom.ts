@@ -33,6 +33,10 @@ export interface ReliefParams {
   holeEdges?: boolean;
   edgeSmooth?: number; // how strongly outlines are smoothed into curves (1 = light) // give cut-through holes the same edge profile as the outside
   raised: boolean;
+  backing?: 'outline' | 'plate'; // cut to the drawing's outline, or sit on a flat rectangle
+  plateMM?: number; // rectangle plate thickness (per face when double-sided: total)
+  plateMarginMM?: number; // border of plate around the design
+  plateCornerMM?: number; // corner radius of the plate
   doubleSided: boolean;
   draftDeg: number;
   shrinkPct: number;
@@ -174,6 +178,7 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
     }
   }
 
+  if (p.backing === 'plate') body = addPlate(body, S, d, p, mmPerPx, cx, cy, tol, draft);
   const k = 1 + Math.max(0, p.shrinkPct) / 100;
   let solid = k !== 1 ? t(body.scale(k)) : body;
   // rest on the bed
@@ -191,6 +196,38 @@ export function buildSolid(d: Design, p: ReliefParams): Built {
     depthClamped: clamped,
     mmPerPx,
   };
+}
+
+/**
+ * Put the finished relief on a flat rectangle plate (like a plaque) instead of cutting it to the outline.
+ * One-sided: the plate is the flat back and the relief stands on it. Double-sided: the plate is the middle
+ * and each face's relief stands on its own side. Cut-through holes go through the plate too.
+ */
+function addPlate(body: M, S: CS, d: Design, p: ReliefParams, mmPerPx: number, cx: number, cy: number, tol: number, draft: number): M {
+  const { CrossSection, Manifold } = wasm!;
+  const P = Math.max(0.4, p.plateMM ?? 2);
+  const margin = Math.max(0, p.plateMarginMM ?? 5);
+  const b = S.bounds();
+  const w = b.max[0] - b.min[0] + 2 * margin, h = b.max[1] - b.min[1] + 2 * margin;
+  const r = Math.min(Math.max(0, p.plateCornerMM ?? 0), w / 2 - 0.1, h / 2 - 0.1);
+  let rect = t(CrossSection.square([w - 2 * r, h - 2 * r], true));
+  if (r > 0.01) rect = t(rect.offset(r, 'Round', 2, 48));
+  rect = t(rect.translate([(b.min[0] + b.max[0]) / 2, (b.min[1] + b.max[1]) / 2]));
+  const holePoly = maskToPolygons(d.holes, mmPerPx, cx, cy, tol, p.edgeSmooth ?? 1);
+  const holes = holePoly.length ? t(CrossSection.evenOdd(holePoly as Pt[][])) : null;
+  if (holes && !holes.isEmpty()) rect = t(rect.subtract(holes));
+  const ov = 0.02; // overlap so the union is one solid
+  if (!p.doubleSided) {
+    const plate = drafted(rect, 0, P, draft);
+    return t(Manifold.union(plate, t(body.translate([0, 0, P - ov]))));
+  }
+  const halfP = P / 2;
+  const plateTop = drafted(rect, 0, halfP, draft);
+  const plate = t(Manifold.union(plateTop, t(plateTop.mirror([0, 0, 1]))));
+  const [top, bottom] = body.splitByPlane([0, 0, 1], 0);
+  t(top);
+  t(bottom);
+  return t(Manifold.union([plate, t(top.translate([0, 0, halfP - ov])), t(bottom.translate([0, 0, -(halfP - ov)]))]));
 }
 
 /** Two flat-backed halves of a double-sided piece, laid side by side, flat faces down. */
@@ -491,6 +528,7 @@ function buildDomed(d: Design, p: ReliefParams): Built {
   half = t(half.simplify(0.01));
   let body = half;
   if (p.doubleSided) body = t(Manifold.union(half, t(half.mirror([0, 0, 1]))));
+  if (p.backing === 'plate') body = addPlate(body, S, d, p, mmPerPx, cx, cy, tol, draft);
   const k = 1 + Math.max(0, p.shrinkPct) / 100;
   let solid = k !== 1 ? t(body.scale(k)) : body;
   const bb = solid.boundingBox();
